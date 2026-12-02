@@ -94,6 +94,8 @@ Callbacks are accepted only from the fixed Intake and only for request IDs this 
 forge test --offline --match-path test/Changeme.t.sol
 ```
 
+`foundry.toml` pins solc 0.8.26, and `--offline` cannot download a compiler. On a fresh machine, install it once while online (for example `svm install 0.8.26`, or run `forge build` once without `--offline`). After that the offline check runs.
+
 The tests run offline against local IMD and Intake doubles etched at the fixed addresses. They cover:
 
 - send-now and exact approval/forwarding
