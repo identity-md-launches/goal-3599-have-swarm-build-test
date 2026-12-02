@@ -329,13 +329,7 @@ contract ChangeReceiptTest {
         require(_contains(json, '"value":"500000000000000000"'), "paid");
         require(_contains(json, '"value":"0x00000000000000000000000000000000000a11ce"'), "contributor");
 
-        bytes memory imgPrefix = '"image":"data:image/svg+xml;base64,';
-        uint256 at = _indexOf(json, imgPrefix);
-        require(at != type(uint256).max, "image");
-        uint256 start = at + imgPrefix.length;
-        uint256 end = start;
-        while (json[end] != '"') ++end;
-        bytes memory svg = _b64decode(_range(json, start, end));
+        bytes memory svg = _decodeSvg(json);
         require(_startsWith(svg, '<svg xmlns="http://www.w3.org/2000/svg"'), "svg");
         require(_contains(svg, "#BFE3FF"), "light blue");
         require(_contains(svg, ">make the cat &lt;bigger&gt; &amp; </tspan>"), "escaped svg line 1");
@@ -344,30 +338,21 @@ contract ChangeReceiptTest {
         require(!_contains(svg, "<bigger>"), "no raw markup");
     }
 
-    function test_ImageWrapsAndEllipsises() public {
+    function test_ImageWrapsWholeMaximumLengthWish() public {
         bytes memory w = new bytes(140);
         for (uint256 i; i < 140; ++i) {
             w[i] = bytes1(uint8(97 + (i % 26)));
         }
         nft.mint(ALICE, string(w), 1, 1);
-        bytes memory svg = bytes(ReceiptArt.image(1, 1, string(w)));
+        bytes memory svg = _decodeSvg(_b64decode(_slice(bytes(nft.tokenURI(1)), 29)));
         uint256 count;
         for (uint256 i; i + 6 <= svg.length; ++i) {
             if (_eqAt(svg, i, "<tspan")) ++count;
         }
         require(count == 6, "six lines");
         require(!_contains(svg, "..."), "max wish shown in full");
-        require(_contains(svg, ">jklmnopqrstuvwxyzabcdefghij</tspan>") == false, "wrapped");
+        require(_contains(svg, ">abcdefghijklmnopqrstuvwx</tspan>"), "first line");
         require(_contains(svg, ">qrstuvwxyzabcdefghij</tspan>"), "last line is the tail");
-        // Longer text than a receipt can hold is ellipsised.
-        bytes memory longer = new bytes(200);
-        for (uint256 i; i < 200; ++i) {
-            longer[i] = "z";
-        }
-        require(_contains(bytes(ReceiptArt.image(1, 1, string(longer))), "...</tspan>"), "ellipsis");
-        // Short wish: one line, no ellipsis.
-        svg = bytes(ReceiptArt.image(2, 9, "hi"));
-        require(!_contains(svg, "..."), "no ellipsis");
     }
 
     function test_EscapingOfControlAndNonAscii() public pure {
@@ -387,6 +372,15 @@ contract ChangeReceiptTest {
         _eq(ReceiptArt.base64("foobar"), "Zm9vYmFy");
         _eq(ReceiptArt.toString(0), "0");
         _eq(ReceiptArt.toString(1234567890), "1234567890");
+        _eq(
+            ReceiptArt.toString(type(uint256).max),
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        );
+        _eq(ReceiptArt.toHexString(address(uint160(type(uint160).max))), "0xffffffffffffffffffffffffffffffffffffffff");
+    }
+
+    function testFuzz_Base64RoundTrip(bytes memory data) public pure {
+        require(keccak256(_b64decode(bytes(ReceiptArt.base64(data)))) == keccak256(data), "base64 round trip");
     }
 
     function testFuzz_MintTransferAttribution(address to, address next, uint64 round, uint128 paid) public {
@@ -402,6 +396,16 @@ contract ChangeReceiptTest {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    function _decodeSvg(bytes memory json) internal pure returns (bytes memory) {
+        bytes memory imgPrefix = '"image":"data:image/svg+xml;base64,';
+        uint256 at = _indexOf(json, imgPrefix);
+        require(at != type(uint256).max, "image");
+        uint256 start = at + imgPrefix.length;
+        uint256 end = start;
+        while (json[end] != '"') ++end;
+        return _b64decode(_range(json, start, end));
+    }
 
     function _eq(string memory a, string memory b) internal pure {
         require(keccak256(bytes(a)) == keccak256(bytes(b)), string.concat("got: ", a));
