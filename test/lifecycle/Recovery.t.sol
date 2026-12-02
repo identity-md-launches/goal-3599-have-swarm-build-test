@@ -121,26 +121,164 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         order(CONTINUE, PRICE);
     }
 
-    // Current behavior: a successful callback with an unusable proof has no timeout escape.
-    function testUnusableSuccessProofLeavesQueuedRoundBlockedAfterOneDay() public {
+    function testUnusableSuccessProofRecoversExactlyOneDayAfterSettlement() public {
         contribute(ALICE, "add rain", PRICE, true);
         contribute(BOB, "add sun", PRICE, false);
         Changeme.Attempt memory first = site.attempt(1);
         bytes memory missingJobId = bytes('{"status":"built"}');
+        // A slow build must still get a full day to publish its proof after settlement.
+        vm.warp(uint256(first.sentAt) + 2 days);
         success(first.requestId, missingJobId);
+        uint256 readyAt = uint256(site.attempt(1).settledAt) + site.RECOVERY_DELAY();
         vm.expectRevert(abi.encodeWithSelector(Changeme.BadResultDocument.selector));
         site.proveJob(1, missingJobId);
 
-        vm.warp(uint256(first.sentAt) + 1 days);
+        vm.warp(readyAt - 1);
+        expectHead(Changeme.HeadMode.NeedsProof, "");
         require(!site.dispatch(), "dispatch accepted an unproven head");
         vm.expectRevert(abi.encodeWithSelector(Changeme.HeadNeedsProof.selector, 1));
         site.retry(JOB1, PRICE);
         vm.expectRevert(abi.encodeWithSelector(Changeme.NothingToRecover.selector));
         site.skip();
-
         require(site.openPool() == PRICE && site.activeAttempt() == 0, "queued state changed");
         require(site.versionCount() == 1 && intake.nonce() == 1, "unexpected version or payment");
         account();
+
+        vm.warp(readyAt);
+        expectHead(Changeme.HeadMode.Unknown, "");
+        require(!site.dispatch(), "unknown head spent pooled funds");
+        vm.expectRevert(abi.encodeWithSelector(Changeme.ParentRequired.selector));
+        site.retry("", PRICE);
+        require(sponsoredRetry(JOB1, 0.6 ether) == 2, "unproven success did not recover");
+        require(site.activeAttempt() == 2 && site.attempt(2).round == 2, "open round not sent");
+        same(site.attempt(2).parentJobId, JOB1);
+        contains(intake.lastBody(), bytes("add sun"));
+        require(site.openRound() == 3 && site.openPool() == PRICE, "retry spent queued funds");
+        require(site.totalSupply() == 2 && site.versionCount() == 1, "retry minted or published");
+        require(imd.balanceOf(BOB) == 100 ether - PRICE, "contributor charged twice");
+        require(site.round(1).state == Changeme.RoundState.Built, "built round changed");
+        require(site.attempt(1).status == Changeme.AttemptStatus.Succeeded, "success history changed");
+        (uint256 r, uint256 a, bytes32 q, bytes32 h, string memory job) = site.version(1);
+        require(r == 1 && a == 1 && q == first.requestId && h == keccak256(missingJobId), "lost version");
+        same(job, "");
+        archivedWish(1, 0, 1, "add rain");
+        archivedWish(2, 0, 2, "add sun");
+        account();
+    }
+
+    function testLateProofAfterRecoveryRetryDoesNotDisturbPendingAttempt() public {
+        lateProofAfterRecovery(false);
+    }
+
+    function testLateProofAfterRecoveryRetryDoesNotReplaceNewerProvenHead() public {
+        lateProofAfterRecovery(true);
+    }
+
+    function lateProofAfterRecovery(bool proveNewerFirst) private {
+        contribute(ALICE, "add rain", PRICE, true);
+        bytes32 first = site.attempt(1).requestId;
+        success(first, document(JOB1));
+        contribute(BOB, "add sun", PRICE, false);
+        vm.warp(uint256(site.attempt(1).settledAt) + site.RECOVERY_DELAY());
+        // The API's newest job can differ from the old result document's job.
+        require(sponsoredRetry(JOB2, PRICE) == 2, "recovery retry");
+        bytes32 second = site.attempt(2).requestId;
+        contribute(ALICE, "add wind", MIN, false);
+        // Hold pooled dispatch while proving the newer job, so the old proof can be
+        // checked against both a pending retry and an idle, proven newer head.
+        intake.setPrice(CONTINUE, address(imd), PRICE + 2 * MIN);
+        if (proveNewerFirst) {
+            success(second, document(JOB3));
+            site.proveJob(2, document(JOB3));
+            expectHead(Changeme.HeadMode.Continue, JOB3);
+            intake.setPrice(CONTINUE, address(imd), PRICE);
+        }
+        uint256 pool = site.openPool();
+        uint256 spent = site.totalSpent();
+        uint256 active = site.activeAttempt();
+
+        vm.prank(BOB);
+        site.proveJob(1, document(JOB1));
+        version(1, 1, 1, first, JOB1);
+        require(site.activeAttempt() == active && site.attemptCount() == 2, "old proof disturbed new attempt");
+        require(site.openPool() == pool && site.totalSpent() == spent && intake.nonce() == 2, "old proof spent");
+        same(site.attempt(2).parentJobId, JOB2);
+        require(!site.attempt(2).parentProven, "old proof changed caller-supplied parent");
+        if (proveNewerFirst) {
+            expectHead(Changeme.HeadMode.Continue, JOB3);
+        } else {
+            expectHead(Changeme.HeadMode.Unknown, "");
+            require(site.attempt(2).status == Changeme.AttemptStatus.Pending, "retry no longer pending");
+            success(second, document(JOB3));
+            expectHead(Changeme.HeadMode.NeedsProof, "");
+            site.proveJob(2, document(JOB3));
+        }
+        version(2, 2, 2, second, JOB3);
+        require(site.versionCount() == 2 && site.totalSupply() == 3, "archive counts changed");
+        // The next pooled build must continue from the newer job, even after the old proof.
+        intake.setPrice(CONTINUE, address(imd), PRICE);
+        require(site.dispatch(), "pooled dispatch did not resume");
+        require(site.activeAttempt() == 3 && site.attempt(3).parentProven, "next attempt not proven");
+        same(site.attempt(3).parentJobId, JOB3);
+        order(CONTINUE, PRICE);
+    }
+
+    function testFullOpenRoundRecoversFromOverdueSuccessProof() public {
+        contribute(ALICE, "add rain", PRICE, true);
+        success(site.attempt(1).requestId, document(JOB1));
+        uint256 count = site.MAX_ROUND_WISHES();
+        for (uint256 i; i < count; ++i) {
+            contribute(BOB, "add sun", MIN, false);
+        }
+        vm.prank(BOB);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.RoundFull.selector, 2));
+        site.contribute("one more", MIN, PRICE);
+        uint256 readyAt = uint256(site.attempt(1).settledAt) + site.RECOVERY_DELAY();
+        vm.warp(readyAt - 1);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.HeadNeedsProof.selector, 1));
+        site.retry(JOB1, PRICE);
+
+        vm.warp(readyAt);
+        expectHead(Changeme.HeadMode.Unknown, "");
+        require(!site.dispatch(), "full round spent pool with unknown head");
+        require(sponsoredRetry(JOB1, PRICE) == 2, "full open round did not recover");
+        require(site.openRound() == 3 && site.activeAttempt() == 2, "full round not sealed");
+        require(site.round(2).wishCount == count && site.round(2).attemptCount == 1, "full round altered");
+        require(site.openPool() == count * MIN && site.totalSupply() == count + 1, "pool or receipts changed");
+        require(imd.balanceOf(BOB) == 100 ether - count * MIN, "full batch charged again");
+        for (uint256 i; i < count; ++i) {
+            archivedWish(2, i, i + 2, "add sun");
+        }
+        contribute(ALICE, "add wind", MIN, false);
+        bytes32 second = site.attempt(2).requestId;
+        success(second, document(JOB2));
+        site.proveJob(2, document(JOB2));
+        require(site.activeAttempt() == 3 && site.attempt(3).round == 3, "next round did not dispatch");
+        require(site.openPool() == (count + 1) * MIN - PRICE, "surplus carry changed");
+        same(site.attempt(3).parentJobId, JOB2);
+        version(2, 2, 2, second, JOB2);
+        order(CONTINUE, PRICE);
+    }
+
+    function testOverdueProofBeforeRetryStillResumesPooledDispatch() public {
+        contribute(ALICE, "add rain", PRICE, true);
+        bytes32 first = site.attempt(1).requestId;
+        success(first, document(JOB1));
+        contribute(BOB, "add sun", PRICE, false);
+        vm.warp(uint256(site.attempt(1).settledAt) + site.RECOVERY_DELAY());
+        expectHead(Changeme.HeadMode.Unknown, "");
+        site.proveJob(1, document(JOB1));
+        version(1, 1, 1, first, JOB1);
+        require(site.activeAttempt() == 2 && site.totalSponsored() == 0, "late proof did not dispatch from pool");
+        require(site.openPool() == 0 && site.attempt(2).parentProven, "pooled continuation changed");
+        same(site.attempt(2).parentJobId, JOB1);
+        order(CONTINUE, PRICE);
+    }
+
+    function expectHead(Changeme.HeadMode expectedMode, string memory expectedParent) private view {
+        (Changeme.HeadMode mode, string memory parent) = site.head();
+        require(mode == expectedMode, "unexpected head mode");
+        same(parent, expectedParent);
     }
 
     function sponsoredRetry(string memory parent, uint256 quote) private returns (uint256 id) {

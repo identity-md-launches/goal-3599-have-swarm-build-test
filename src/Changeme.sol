@@ -22,7 +22,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     uint256 public constant MIN_ENTRY = 0.1 ether;
     /// @notice Wishes per round, equal to the order encoder's per-request maximum.
     uint256 public constant MAX_ROUND_WISHES = WishOrders.MAX_WISHES;
-    /// @notice A sent attempt that has not reported back may be retried or skipped after this.
+    /// @notice Delay before recovering a silent attempt or an unproven success.
     uint256 public constant RECOVERY_DELAY = 1 days;
     /// @notice Largest result document `proveJob` accepts (bounds calldata scanning).
     uint256 public constant MAX_RESULT_DOC_BYTES = 262_144;
@@ -49,8 +49,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     enum HeadMode {
         Open, // no project yet: job.open
         Continue, // continue from a proven newest job
-        NeedsProof, // newest attempt succeeded but its job id is not proven yet (anyone: proveJob)
-        Unknown // newest attempt failed or went silent: only a caller-funded retry may name the head
+        NeedsProof, // newest success is unproven and still within RECOVERY_DELAY (anyone: proveJob)
+        Unknown // failed, silent or overdue proof: only a caller-funded retry may name the head
     }
 
     struct Round {
@@ -212,7 +212,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     /// @notice Pay a new attempt yourself, at the live quote (at most `maxPrice`). Allowed when
     /// (a) the active attempt failed, or was sent at least RECOVERY_DELAY ago without reporting:
     ///     the same round is sent again; or
-    /// (b) nothing is running but the project head is unknown (after a failed or skipped build),
+    /// (b) nothing is running but the project head is unknown (including a success still unproven
+    ///     RECOVERY_DELAY after settlement),
     ///     or the open round is full and the pool cannot cover the quote: the open round is sent.
     /// Contributors are never charged again. `parentJobId` must be empty unless the head is
     /// unknown; then pass the project's newest job id (empty opens a new project, only allowed
@@ -312,9 +313,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         emit RoundBuilt(a.round, id, v, requestId, resultHash, uri);
     }
 
-    function onFailure(bytes32 requestId, uint8 status, bytes32 reason, uint16, uint16, bytes calldata)
-        external
-    {
+    function onFailure(bytes32 requestId, uint8 status, bytes32 reason, uint16, uint16, bytes calldata) external {
         IntakeBinding.requireCallbackCaller();
         uint256 id = attemptOfRequest[requestId];
         if (id == 0) revert UnknownRequest(requestId);
@@ -397,18 +396,22 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         _rounds[next].firstToken = uint64(totalSupply() + 1);
     }
 
-    function _send(uint256 roundId, bool continuation, string memory parent, bool proven, uint256 price, address sponsor)
-        private
-        returns (uint256 id)
-    {
+    function _send(
+        uint256 roundId,
+        bool continuation,
+        string memory parent,
+        bool proven,
+        uint256 price,
+        address sponsor
+    ) private returns (uint256 id) {
         (, string[] memory wishes) = roundWishes(roundId);
         bytes32 action;
         bytes memory body;
         if (continuation) {
             (action, body) = WishOrders.continueFrom(parent, wishes);
         } else {
+            // Open heads already supply an empty parent.
             (action, body) = WishOrders.open(wishes);
-            parent = "";
         }
         id = ++attemptCount;
         Round storage r = _rounds[roundId];
@@ -456,8 +459,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         if (last == 0) return (HeadMode.Open, "", true);
         Attempt storage a = _attempts[last];
         if (a.status == AttemptStatus.Succeeded) {
-            if (bytes(a.jobId).length == 0) return (HeadMode.NeedsProof, "", false);
-            return (HeadMode.Continue, a.jobId, true);
+            if (bytes(a.jobId).length != 0) return (HeadMode.Continue, a.jobId, true);
+            if (block.timestamp < uint256(a.settledAt) + RECOVERY_DELAY) return (HeadMode.NeedsProof, "", false);
         }
         if (a.status == AttemptStatus.Refused && a.parentProven) {
             // Admission refused: no job was created, so the head is what this attempt named.

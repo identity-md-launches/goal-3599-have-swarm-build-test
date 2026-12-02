@@ -55,11 +55,12 @@ Only one attempt is active at a time. The next parent is derived from the newest
 | --- | --- | --- |
 | none | `Open` | `job.open` with `"ipfs":"made-by-chat"` |
 | Succeeded, job proven | `Continue(jobId)` | `job.continue` with `parentJobId = jobId` |
-| Succeeded, not proven | `NeedsProof` | anyone calls `proveJob` with the result document from the callback `uri` |
+| Succeeded, not proven, before `settledAt + RECOVERY_DELAY` | `NeedsProof` | anyone calls `proveJob` with the result document from the callback `uri` |
+| Succeeded, still not proven, at or after `settledAt + RECOVERY_DELAY` | `Unknown` | only a caller-funded `retry` can name the newest project job; a late `proveJob` is still accepted |
 | Refused (status 1) with a proven parent | the same parent | refusals create no job, so the head is unchanged |
 | Failed, Abandoned or Pending | `Unknown` | only a caller-funded `retry` can name the head |
 
-The callback carries no job ID, so the contract cannot learn the head after a failed job. In that case a pooled round cannot go out. Anyone can unblock it by paying for one attempt with `retry(apiHead, maxPrice)`, using `project.head` from `GET /jobs/:id`. A wrong head risks only that caller's payment. Once that attempt succeeds and is proven, pooled dispatch continues.
+The callback carries no job ID, so the contract cannot learn the head after a failed job or a success whose result cannot be proven. With an `Unknown` head a pooled round cannot go out. Anyone can unblock it by paying for one attempt with `retry(apiHead, maxPrice)`, using `project.head` from `GET /jobs/:id`. A wrong head risks only that caller's payment. Once that attempt succeeds and is proven, pooled dispatch continues.
 
 ## Callbacks
 
@@ -69,11 +70,12 @@ Callbacks are accepted only from the fixed Intake and only for request IDs this 
 
 ## Recovery
 
-- **When.** The active attempt can be recovered immediately after a reported failure (`Refused` or `Failed`). If it never reports back, it can be recovered from `sentAt + 1 day`. Nothing can freeze the site for good.
+- **When.** The active attempt can be recovered immediately after a reported failure (`Refused` or `Failed`). If it never reports back, it can be recovered from `sentAt + 1 day`. A successful attempt whose job remains unproven stays `NeedsProof` until `settledAt + 1 day`, then becomes `Unknown` at exactly that timestamp. This covers result documents that are unavailable, exceed `MAX_RESULT_DOC_BYTES`, or have no usable top-level `jobId`. The proof delay starts at settlement, even if the build itself took more than a day. Nothing can freeze the site for good.
 - **`skip()`** abandons the round. Its wishes and NFTs remain in the archive. It then tries to send the next round from the pool.
-- **`retry(parentJobId, maxPrice)`** resends the same round's wishes. The caller pays the full live quote, and contributors are never charged again. While idle, `retry` is allowed only when the head is `Unknown`, or when a full round's pool cannot pay. In that case it sends the open round and leaves the pool for later rounds.
+- **`retry(parentJobId, maxPrice)`** resends the same round's wishes when an attempt is active. The caller pays the full live quote, and contributors are never charged again. While idle, `retry` is allowed only when the head is `Unknown`, or when a full round's pool cannot pay. In that case it sends the open round and leaves the pool for later rounds. After an overdue success proof, it sends the open round (including a full one), preserving the already recorded version and successful attempt. `dispatch()` still returns false with an `Unknown` head, and `skip()` still requires an active attempt.
 - **`parentJobId`** must be empty unless the head is `Unknown`. When it is `Unknown`, an empty value reopens a project, which is allowed only before any version exists.
 - **Late results.** A result that arrives for an abandoned attempt is stale and cannot change the selected version. The last good version stays selected while waiting or recovering.
+- **Late proofs.** `proveJob` remains available after the delay. Before a recovery retry, proving the newest success restores the known head and tries pooled dispatch. After a newer attempt exists, proving the older success only fills in its archived job ID: it cannot change the newer head or active attempt, dispatch a round, or create another version.
 
 ## Archive reads
 
@@ -91,10 +93,11 @@ Callbacks are accepted only from the fixed Intake and only for request IDs this 
 ## Checks
 
 ```sh
-forge test --offline --match-path test/Changeme.t.sol
+forge test
+forge build --sizes
 ```
 
-`foundry.toml` pins solc 0.8.26, and `--offline` cannot download a compiler. On a fresh machine, install it once while online (for example `svm install 0.8.26`, or run `forge build` once without `--offline`). After that the offline check runs.
+`foundry.toml` pins solc 0.8.26. To use `forge test --offline` on a fresh machine, install the compiler once while online (for example `svm install 0.8.26`, or run `forge build` once without `--offline`).
 
 The tests run offline against local IMD and Intake doubles etched at the fixed addresses. They cover:
 
@@ -109,9 +112,11 @@ The tests run offline against local IMD and Intake doubles etched at the fixed a
 - the last good version kept after a failed continuation
 - skip after a refusal, then pooled continuation
 - result-document proof rejection
+- recovery from an unusable success proof at exactly one day after settlement, with the preceding second blocked
+- late proofs before and after recovery, full open round recovery, and preserved pool accounting
 - receipt metadata
 
-Runtime size is about 24.36 KB, under the 24,576-byte limit, with the repository's optimizer settings.
+Runtime size is 24,385 bytes with the repository's optimizer settings, under the project's 24,476-byte ceiling and Ethereum's 24,576-byte limit. `forge build --sizes` reports the current compiled size.
 
 ## Post-deployment checks (never block deployment)
 
