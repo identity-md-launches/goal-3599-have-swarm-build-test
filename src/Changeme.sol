@@ -348,9 +348,12 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     /// @notice Give up on the active round RECOVERY_DELAY after it was sent, whatever it reported.
     /// Its wishes and receipts stay in the archive; the last good version stays selected.
-    /// Then the next round is sent from the pool if possible.
     /// A round under candidate recovery may be skipped RECOVERY_DELAY after its newest candidate was
     /// sent; candidates still running then become stale.
+    /// @dev review-l1: the skip transition commits on its own. It neither reads the Intake quote nor
+    /// touches IMD nor submits a request, so a positive quote with a reverting request, an unavailable
+    /// quote, a failing approval or a silent Intake can never undo it. The next round is sent by a
+    /// separate `dispatch()`, `contribute` or `proveJob` call once the head and the Intake allow it.
     function skip() external nonReentrant {
         uint256 id = activeAttempt;
         uint256 roundId = recoveringRound;
@@ -367,7 +370,6 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         }
         _rounds[roundId].state = RoundState.Skipped;
         emit RoundSkipped(roundId, id, msg.sender);
-        _dispatch(type(uint256).max, false);
     }
 
     /// @notice Prove the job id of a successful attempt with its exact result document

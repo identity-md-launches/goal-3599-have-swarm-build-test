@@ -142,6 +142,8 @@ contract RecoveryControlTest is LifecycleFixture {
         uint256 sponsored = site.totalSponsored();
         site.skip();
         require(site.totalSponsored() == sponsored && site.round(2).state == Changeme.RoundState.Skipped, "skip");
+        require(site.activeAttempt() == 0, "skip sent instead of committing"); // review-l1
+        require(site.dispatch(), "dispatch did not send the next round");
         require(site.activeAttempt() == 3 && site.attempt(3).parentProven, "pool did not continue proven head");
         same(site.attempt(3).parentJobId, JOB1);
         order(CONTINUE, PRICE);
@@ -243,7 +245,9 @@ contract RecoveryControlTest is LifecycleFixture {
         site.proveJob(1, document(JOB1)); // head stays Unknown while the round recovers
         expectHead(Changeme.HeadMode.Unknown, "");
         vm.warp(block.timestamp + 1 days);
-        site.skip(); // one pooled send from the proven JOB1
+        site.skip(); // review-l1: commits without sending
+        require(site.activeAttempt() == 0, "skip sent");
+        require(site.dispatch(), "dispatch did not resume"); // one pooled send from the proven JOB1
         uint256 next = site.activeAttempt();
         require(site.attempt(next).parentProven, "pool did not resume");
         order(CONTINUE, PRICE);

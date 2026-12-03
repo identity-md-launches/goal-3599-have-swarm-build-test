@@ -356,8 +356,10 @@ contract ChangemeTest {
         _contribute(CAROL, "v three", PRICE, PRICE); // waits in round 3
         _fail(2, 1); // refused: no job created, head unchanged
         vm.warp(block.timestamp + 1 days); // liveness-4: refusal also waits sentAt + one day
-        c.skip(); // then pool sends round 3
+        c.skip(); // review-l1: the skip sends nothing ...
         _ok(c.round(2).state == Changeme.RoundState.Skipped, "round 2 skipped");
+        _ok(c.activeAttempt() == 0, "skip left the slot idle");
+        _ok(c.dispatch(), "dispatch sends round 3"); // ... a separate call sends the next round
         Changeme.Attempt memory a = c.attempt(3);
         _ok(a.round == 3 && a.continuation && a.parentProven, "round 3 from pool");
         _ok(keccak256(bytes(a.parentJobId)) == keccak256(bytes(JOB1)), "proven head reused");

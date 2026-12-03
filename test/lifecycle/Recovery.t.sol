@@ -132,6 +132,8 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         vm.warp(readyAt);
         vm.prank(BOB);
         site.skip();
+        require(site.activeAttempt() == 0 && site.round(2).state == Changeme.RoundState.Skipped, "skip sent");
+        require(site.dispatch(), "dispatch did not send round 3"); // review-l1: skip never sends
         require(site.activeAttempt() == 3 && site.totalSponsored() == 0, "pooled recovery after refusal");
         require(site.attempt(3).round == 3 && site.attempt(3).parentProven, "wrong round or parent");
         same(site.attempt(3).parentJobId, JOB1);
