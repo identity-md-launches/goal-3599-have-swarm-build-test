@@ -28,6 +28,10 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     uint256 public constant MAX_RESULT_DOC_BYTES = 16_384;
     /// @notice Deepest JSON nesting `proveJob` accepts.
     uint256 public constant MAX_JSON_DEPTH = 64;
+    /// @notice Most URI bytes a success callback copies into RoundBuilt (liveness-6). A longer URI is
+    /// accepted, emitted truncated with its full length; the full URI is the `uri` of Intake's
+    /// `Completed(requestId, ...)` event (see docs/security/CALLBACKS.md).
+    uint256 public constant MAX_CALLBACK_URI_BYTES = 256;
 
     // ------------------------------------------------------------------ types
 
@@ -128,7 +132,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         uint256 indexed version,
         bytes32 requestId,
         bytes32 resultHash,
-        string uri
+        string uri, // at most MAX_CALLBACK_URI_BYTES bytes: a prefix when uriLength is larger
+        uint256 uriLength
     );
     event AttemptFailed(
         uint256 indexed round, uint256 indexed attemptId, bytes32 indexed requestId, uint8 status, bytes32 reason
@@ -297,11 +302,12 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     // ================================================================== Intake callbacks
 
-    /// @dev Bounded work only (a few storage writes); stays far below the 200,000 gas stipend.
+    /// @dev intake-2 / liveness-6: authenticated caller, our own recorded request, and Intake's own
+    /// record of that request (payer, callback target and selector are this contract, completed is
+    /// set) before anything settles. URI work is capped at MAX_CALLBACK_URI_BYTES. Bounded work only:
+    /// no proof parsing, no dispatch, no wish iteration; stays far below the 200,000 gas stipend.
     function onResult(bytes32 requestId, bytes32 resultHash, string calldata uri) external {
-        IntakeBinding.requireCallbackCaller();
-        uint256 id = attemptOfRequest[requestId];
-        if (id == 0) revert UnknownRequest(requestId);
+        uint256 id = _callbackAttempt(requestId);
         Attempt storage a = _attempts[id];
         if (id != activeAttempt || a.status != AttemptStatus.Pending) {
             emit StaleCallback(id, requestId, true);
@@ -316,13 +322,14 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         Round storage r = _rounds[a.round];
         r.state = RoundState.Built;
         r.version = uint64(v);
-        emit RoundBuilt(a.round, id, v, requestId, resultHash, uri);
+        bytes calldata u = bytes(uri);
+        uint256 n = u.length;
+        if (n > MAX_CALLBACK_URI_BYTES) u = u[:MAX_CALLBACK_URI_BYTES];
+        emit RoundBuilt(a.round, id, v, requestId, resultHash, string(u), n);
     }
 
     function onFailure(bytes32 requestId, uint8 status, bytes32 reason, uint16, uint16, bytes calldata) external {
-        IntakeBinding.requireCallbackCaller();
-        uint256 id = attemptOfRequest[requestId];
-        if (id == 0) revert UnknownRequest(requestId);
+        uint256 id = _callbackAttempt(requestId);
         Attempt storage a = _attempts[id];
         if (id != activeAttempt || a.status != AttemptStatus.Pending) {
             emit StaleCallback(id, requestId, false);
@@ -333,6 +340,14 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         a.failureStatus = status;
         a.failureReason = reason;
         emit AttemptFailed(a.round, id, requestId, status, reason);
+    }
+
+    /// @dev Caller is Intake, the ID is one of ours, and Intake records it as our completed request.
+    function _callbackAttempt(bytes32 requestId) private view returns (uint256 id) {
+        IntakeBinding.requireCallbackCaller();
+        id = attemptOfRequest[requestId];
+        if (id == 0) revert UnknownRequest(requestId);
+        IntakeBinding.requireCompletedOwnRequest(requestId);
     }
 
     // ================================================================== reads

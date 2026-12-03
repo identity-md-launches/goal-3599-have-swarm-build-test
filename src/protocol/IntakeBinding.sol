@@ -27,6 +27,7 @@ library IntakeBinding {
     error ApprovalFailed();
     error AllowanceNotConsumed(uint256 remaining);
     error NotIntake(address caller);
+    error RequestNotCompleted(bytes32 requestId);
 
     /// @notice Zero is unavailable, never a free build. Read separately for open and continue.
     function price(bytes32 action) internal view returns (uint256 amount) {
@@ -59,9 +60,22 @@ library IntakeBinding {
         if (remaining != 0) revert AllowanceNotConsumed(remaining);
     }
 
-    /// @dev Caller authentication alone is insufficient: also check your own pending request ID.
+    /// @dev Caller authentication alone is insufficient: also check your own pending request ID and
+    /// requireCompletedOwnRequest.
     function requireCallbackCaller() internal view {
         if (msg.sender != INTAKE) revert NotIntake(msg.sender);
+    }
+
+    /// @notice intake-2: a callback naming `requestId` settles it only if Intake's own record says it
+    /// is this contract's completed request with this contract's result callback. This stops a writer
+    /// completing an outsider request X from settling our still-pending R through X's args. It cannot
+    /// prove which completion carried the args or that the reported result is honest (writer trust).
+    function requireCompletedOwnRequest(bytes32 requestId) internal view {
+        (address payer, address target, bytes4 selector, bool completed) = IIntake(INTAKE).requests(requestId);
+        if (
+            !completed || payer != address(this) || target != address(this)
+                || selector != IIntakeReceiver.onResult.selector
+        ) revert RequestNotCompleted(requestId);
     }
 
     function _approve(IIMD token, uint256 amount) private {

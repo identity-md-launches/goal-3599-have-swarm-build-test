@@ -271,11 +271,14 @@ contract ChangemeTest {
         _contribute(ALICE, "gas check", PRICE, PRICE);
         bytes32 id = _req(1);
         string memory uri = "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/result.json";
-        uint256 g = gasleft();
+        // intake-2: a direct Intake-sender call for a request Intake has not completed settles nothing.
         vm.prank(INTAKE);
+        vm.expectRevert(abi.encodeWithSelector(IntakeBinding.RequestNotCompleted.selector, id));
         c.onResult(id, keccak256("doc"), uri);
-        uint256 used = g - gasleft();
-        _ok(used < 150_000, "onResult well under 200,000");
+        // The genuine completion is delivered within the double's exact 200,000 gas stipend.
+        intake.complete(id, 0, keccak256("doc"), uri, abi.encode(id, keccak256("doc"), uri));
+        _ok(intake.lastDelivered(), "onResult within 200,000");
+        _eq(c.versionCount(), 1, "settled");
     }
 
     // ------------------------------------------------------------------ recovery

@@ -62,6 +62,12 @@ contract IntakeDouble is IIntake {
         priceOf[action][asset] = amount;
     }
 
+    /// @notice Fixture-only: models a reduced or suppressed callback stipend (intake-3 / intake-4).
+    function setCallbackGas(uint64 gas_) external {
+        require(msg.sender == owner, "not fixture owner");
+        callbackGas = gas_;
+    }
+
     function request(bytes32 action, bytes calldata body, Callback calldata callback, address asset, uint256 amount)
         external
         payable
