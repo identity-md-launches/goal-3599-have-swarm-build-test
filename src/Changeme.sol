@@ -111,6 +111,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     error EmptyRound(uint256 round);
     error ParentNotAccepted();
     error ParentRequired();
+    error ParentSuperseded(uint256 version);
     error HeadNeedsProof(uint256 attemptId);
     error UnknownRequest(bytes32 requestId);
     error UnknownAttempt(uint256 attemptId);
@@ -193,6 +194,9 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     mapping(uint256 => uint256) private _cancelledWishes;
     mapping(uint256 => Attempt) private _attempts;
     mapping(uint256 => uint256) private _versionAttempt;
+    /// @dev keccak256(proven jobId) => version; written only in proveJob (recovery-r1).
+    mapping(bytes32 => uint256) private _provenVersion;
+    uint256 private _newestProven;
     /// @notice Intake request id to attempt id (zero: not ours).
     mapping(bytes32 => uint256) public attemptOfRequest;
 
@@ -314,6 +318,9 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
             } else {
                 mode = HeadMode.Continue;
                 parent = parentJobId; // shape checked by the encoder
+                // recovery-r1: the chain refutes a parent proven for any version but the newest proven.
+                uint256 pv = _provenVersion[keccak256(bytes(parentJobId))];
+                if (pv != 0 && pv != _newestProven) revert ParentSuperseded(pv);
             }
         } else if (bytes(parentJobId).length != 0) {
             revert ParentNotAccepted();
@@ -397,6 +404,9 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         if (h != a.resultHash) revert ResultHashMismatch(a.resultHash, h);
         string memory jobId = _topLevelJobId(resultDocument);
         a.jobId = jobId;
+        uint256 pv = _rounds[a.round].version;
+        _provenVersion[keccak256(bytes(jobId))] = pv;
+        if (pv > _newestProven) _newestProven = pv;
         emit JobProven(attemptId, _rounds[a.round].version, jobId);
         if (dispatchNext && attemptId == headAttempt) _dispatch(type(uint256).max, false);
     }

@@ -78,12 +78,16 @@ Invariant: `activeAttempt != 0` implies `recoveringRound == 0` (while a round re
   the sole recovery slot: candidates never hold `activeAttempt`, honest sponsors add their own candidate
   in the same block, and a failing/refused wrong candidate changes nothing. Not a documentation, price or
   rename change: the lock no longer exists for unproven parents.
-- **recovery-r1 (medium, OPEN).** The protocol gives no on-chain evidence that a caller-supplied
-  parent is the project's newest job. If a wrong-parent candidate is delivered successfully before the
-  honest one, it becomes the canonical version (sponsor-funded only; old versions, pool and receipts
-  intact; `parentProven == false` marks it). Concurrent candidates may also leave extra jobs in the
-  project, so the proven head after recovery may not be the API's newest job. Needs an Intake/API proof
-  of parent lineage or a requester decision.
+- **recovery-r1 (medium, partly fixed; residual open).** The Intake plane's rule ("Continuing a project"
+  in https://imd.fun/docs/llms.txt) admits a continuation only from the paying wallet and only from the
+  project's newest job. Guard: `proveJob` records `keccak256(jobId) => version` and the newest proven
+  version; `retry` with an unknown head reverts `ParentSuperseded(version)` before any payment when the
+  named parent equals the proven job id of any version but the newest proven one. Unseen ids, the newest
+  proven id and unproven jobs (including a blocked job, which is on no chain) are still sent as
+  candidates. The record is written only in `proveJob`, never in a callback (callback gas unchanged). A
+  job proven late is refused from then on unless it is the newest proven; a candidate already sent is
+  untouched. Remaining: the plane accepting a parent its own rule refuses (a wrong but unseen or
+  unproven parent winning as a version) is visible only on a live order; sponsor-funded only, medium.
 - **recovery-r3 (medium, fixed).** Found in review of `0b38aa4`. Candidates can create jobs newer
   than the head the contract holds (a losing candidate, or an old success proven while its round
   recovers). A refused continuation kept that same parent as a known head, so every later `skip()`

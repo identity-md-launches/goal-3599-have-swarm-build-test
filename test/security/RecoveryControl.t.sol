@@ -227,7 +227,7 @@ contract RecoveryControlTest is LifecycleFixture {
         site.skip();
         require(site.activeAttempt() == 0 && site.totalSpent() == spent, "pool re-sent a refused parent");
         require(site.openPool() == PRICE, "waiting pool changed");
-        uint256 again = candidate(SPONSOR, JOB1);
+        uint256 again = candidate(SPONSOR, WRONG);
         success(site.attempt(again).requestId, document(JOB2));
         site.proveJob(again, document(JOB2));
         expectHead(Changeme.HeadMode.Continue, JOB2);
@@ -256,5 +256,95 @@ contract RecoveryControlTest is LifecycleFixture {
         vm.warp(block.timestamp + 1 days);
         uint256 retried = candidate(SPONSOR, JOB2); // parent is required and sponsor-funded
         require(site.recoveringRound() == site.attempt(next).round && retried == next + 1, "candidate recovery");
+    }
+
+    string internal constant NEVER = "77777777-7777-7777-7777-777777777777";
+    string internal constant JOB4 = "44444444-4444-4444-4444-444444444444";
+
+    function threeVersionsThenFailure() private returns (uint256 readyAt) {
+        publishFirst();
+        contribute(BOB, "add rain", PRICE, true);
+        success(site.attempt(2).requestId, document(JOB2));
+        site.proveJob(2, document(JOB2));
+        contribute(BOB, "add sun", PRICE, true);
+        success(site.attempt(3).requestId, document(JOB3));
+        site.proveJob(3, document(JOB3));
+        contribute(BOB, "add moon", PRICE, true);
+        failure(site.attempt(4).requestId, 2);
+        readyAt = uint256(site.attempt(4).sentAt) + 1 days;
+        vm.warp(readyAt);
+    }
+
+    // recovery-r1: a parent the chain proved to be an older version is refused before any payment.
+    function testRetryRefusesSupersededProvenParents() public {
+        threeVersionsThenFailure();
+        string[2] memory old = [JOB1, JOB2];
+        for (uint256 i = 0; i < 2; i++) {
+            uint256 bal = imd.balanceOf(SPONSOR);
+            uint256 pulled = site.totalSponsored();
+            vm.prank(SPONSOR);
+            vm.expectRevert(abi.encodeWithSelector(Changeme.ParentSuperseded.selector, i + 1));
+            site.retry(old[i], PRICE);
+            require(imd.balanceOf(SPONSOR) == bal && site.totalSponsored() == pulled, "pulled IMD");
+        }
+        candidate(SPONSOR, JOB3);
+    }
+
+    function testRetryAcceptsNewestProvenOrUnseenParent() public {
+        uint256 r = threeVersionsThenFailure();
+        candidate(SPONSOR, NEVER);
+        vm.warp(r);
+        candidate(ATTACKER2(), JOB3);
+    }
+
+    function ATTACKER2() private returns (address a) {
+        a = address(0xB0B2);
+        imd.mint(a, 100 ether);
+        vm.prank(a);
+        imd.approve(address(site), 100 ether);
+    }
+
+    // A job proven late is refused unless it is the newest proven; a sent candidate is untouched.
+    function testLateProvenJobRefusedUnlessNewestAndSentCandidateUntouched() public {
+        publishFirst();
+        contribute(BOB, "add rain", PRICE, true);
+        success(site.attempt(2).requestId, document(JOB2));
+        contribute(BOB, "add sun", PRICE, false);
+        uint256 readyAt = uint256(site.attempt(2).settledAt) + 1 days;
+        vm.warp(readyAt);
+        uint256 sent = candidate(SPONSOR, JOB2); // v2 unproven: accepted as a candidate
+        site.proveJob(2, document(JOB2)); // proven late, now the newest proven
+        require(site.attempt(sent).status == Changeme.AttemptStatus.Pending, "candidate touched");
+        same(site.attempt(sent).parentJobId, JOB2);
+        // v1 stays refused; v2 (newest proven) is now the head, so naming it is not accepted either.
+        imd.mint(ATTACKER, 100 ether);
+        vm.prank(ATTACKER);
+        imd.approve(address(site), 100 ether);
+        vm.prank(ATTACKER);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.ParentSuperseded.selector, 1));
+        site.retry(JOB1, PRICE);
+    }
+
+    // Late proof of an older version while a newer one is proven: refused from then on.
+    function testOlderVersionProvenLateIsRefused() public {
+        publishFirst();
+        contribute(BOB, "add rain", PRICE, true);
+        success(site.attempt(2).requestId, document(JOB2));
+        contribute(BOB, "add sun", PRICE, false);
+        vm.warp(uint256(site.attempt(2).settledAt) + 1 days);
+        uint256 good = candidate(SPONSOR, JOB2);
+        success(site.attempt(good).requestId, document(JOB3));
+        site.proveJob(good, document(JOB3));
+        site.proveJob(2, document(JOB2)); // late, older than the newest proven
+        if (site.activeAttempt() == 0) contribute(BOB, "add moon", PRICE, true);
+        uint256 next = site.activeAttempt();
+        failure(site.attempt(next).requestId, 2);
+        vm.warp(uint256(site.attempt(next).sentAt) + 1 days);
+        imd.mint(ATTACKER, 100 ether);
+        vm.prank(ATTACKER);
+        imd.approve(address(site), 100 ether);
+        vm.prank(ATTACKER);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.ParentSuperseded.selector, 2));
+        site.retry(JOB2, PRICE);
     }
 }

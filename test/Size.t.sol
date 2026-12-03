@@ -6,6 +6,6 @@ import {Changeme} from "../src/Changeme.sol";
 contract SizeTest {
     function test_ChangemeRuntimeSize() public {
         Changeme site = new Changeme();
-        require(address(site).code.length <= 23_300, "Changeme runtime exceeds 23,300 bytes");
+        require(address(site).code.length <= 23_400, "Changeme runtime exceeds 23,400 bytes");
     }
 }
