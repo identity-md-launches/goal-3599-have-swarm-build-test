@@ -245,16 +245,61 @@ contract FundingExitTest is LifecycleFixture {
         site.refund(1);
     }
 
-    function testExpiredCreditCannotBeRacedAwayByNewWishOrPriceDrop() public {
+    function testRefundOrderedFirstRemovesCreditAndWishFromLaterSend() public {
+        contribute(ALICE, "old zebra", 0.4 ether, false);
+        vm.warp(deadline(1));
+        claim(ALICE, 1, 0.4 ether);
+        intake.setPrice(OPEN, address(imd), MIN);
+        require(!site.dispatch() && site.availableFunding(1) == 0, "reclaimed credit spent");
+        contribute(BOB, "fresh otter", MIN, true);
+        require(!has(intake.lastBody(), "old zebra") && cancelled(1), "reclaimed wish built");
+        require(site.totalSpent() == MIN && site.totalRefunded() == 0.4 ether, "double use");
+        account();
+    }
+
+    function testSendOrderedFirstSpendsMatureCreditExactlyOnce() public {
         contribute(ALICE, "old", 0.4 ether, false);
         vm.warp(deadline(1));
         intake.setPrice(OPEN, address(imd), MIN);
-        require(!site.dispatch() && site.availableFunding(1) == 0, "mature credit spent");
-        contribute(BOB, "fresh", MIN, true);
-        require(site.unspentContribution(1) == 0.4 ether && site.unspentContribution(2) == 0, "wrong allocation");
-        claim(ALICE, 1, 0.4 ether);
-        require(cancelled(1), "pending wish must be excluded from retries");
-        contains(intake.lastBody(), "old"); // the earlier paid request cannot be retracted
+        require(site.availableFunding(1) == 0.4 ether && site.dispatch(), "mature credit not pooled");
+        require(site.unspentContribution(1) == 0.3 ether, "wrong spend");
+        claim(ALICE, 1, 0.3 ether);
+        require(site.totalSpent() == MIN && site.totalRefunded() == 0.3 ether, "double use");
+        vm.prank(ALICE);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NoCredit.selector, 1));
+        site.refund(1);
+    }
+
+    function testBatchSpreadOverManyDaysStillSendsAtFullPrice() public {
+        for (uint256 i; i < 4; ++i) {
+            contribute(i % 2 == 0 ? ALICE : BOB, "slow", MIN, false);
+            vm.warp(block.timestamp + 3 days);
+        }
+        contribute(ALICE, "last", MIN, true);
+        require(site.openPool() == 0 && site.totalSpent() == PRICE, "old credit did not pool");
+        order(OPEN, PRICE);
+    }
+
+    function testWaitingPastDeadlineCannotBuyAFreeWish() public {
+        contribute(ALICE, "waiter", MIN, false);
+        vm.warp(deadline(1));
+        contribute(BOB, "payer", PRICE, true);
+        contains(intake.lastBody(), "waiter");
+        require(site.unspentContribution(1) == 0, "waiter rode free");
+        require(site.unspentContribution(2) == MIN, "payer surplus");
+        vm.prank(ALICE);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NoCredit.selector, 1));
+        site.refund(1);
+    }
+
+    function testQueuedMatureCreditFundsNextBatchAfterStallClears() public {
+        contribute(ALICE, "start", PRICE, true);
+        contribute(BOB, "queued", PRICE, false);
+        vm.warp(deadline(2) + 5 days);
+        success(site.attempt(1).requestId, document(JOB1));
+        site.proveJob(1, document(JOB1));
+        require(site.attemptCount() == 2 && site.unspentContribution(2) == 0, "stalled batch not sent");
+        order(CONTINUE, PRICE);
     }
 
     function testCancelledWishExcludedFromFirstSendAndRetryButArchived() public {
@@ -326,21 +371,23 @@ contract FundingExitTest is LifecycleFixture {
         account();
     }
 
-    function testFullBatchShortfallPreservesMatureCredit() public {
+    function testFullBatchShortfallUsesMatureUnclaimedCreditFirst() public {
         intake.setPrice(OPEN, address(imd), 6 ether);
         for (uint256 i; i < 50; ++i) contribute(i % 2 == 0 ? ALICE : BOB, "batch", MIN, false);
         vm.warp(deadline(1));
         claim(ALICE, 1, MIN);
         uint256 before = imd.balanceOf(SPONSOR);
         vm.prank(SPONSOR);
-        site.fundShortfall(1, 6 ether);
-        require(site.totalSponsored() == 6 ether && imd.balanceOf(SPONSOR) == before - 6 ether, "wrong mature shortfall");
-        require(site.openPool() == 49 * MIN && site.totalSupply() == 50, "mature credit spent or sponsor minted");
+        site.fundShortfall(1, 1.1 ether);
+        require(site.totalSponsored() == 1.1 ether && imd.balanceOf(SPONSOR) == before - 1.1 ether, "wrong shortfall");
+        require(site.openPool() == 0 && site.totalSupply() == 50, "credit left or sponsor minted");
         order(OPEN, 6 ether);
-        claim(BOB, 2, MIN);
+        vm.prank(BOB);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NoCredit.selector, 2));
+        site.refund(2);
     }
 
-    function testFullBatchRefundHolesUseOnlyFreshCreditsInMintOrder() public {
+    function testFullBatchRefundHolesAreSkippedInMintOrder() public {
         intake.setPrice(OPEN, address(imd), 10 ether);
         contribute(ALICE, "old cancelled", MIN, false);
         vm.warp(deadline(1));

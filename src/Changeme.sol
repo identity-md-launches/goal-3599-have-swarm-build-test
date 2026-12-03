@@ -93,7 +93,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     /// @notice Credit belongs to the receipt's original contributor, never its NFT holder.
     struct Credit {
         uint256 remaining;
-        uint256 refundableAt; // fixed at contribution time; neither sends nor retries extend it
+        uint256 refundableAt; // earliest refund; fixed at contribution time and never extended
         bool cancelled; // a refund before Built excludes this wish from every later request
     }
 
@@ -263,7 +263,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     /// @notice Return all remaining credit to its original payer after one day. No Intake or
     /// head reads, approval, sponsor or dispatch. The receipt and original wish remain archived.
-    /// Mature credit is excluded from spending even before this call, so a send cannot race it away.
+    /// Until this call, unspent credit keeps funding its own batch (even past the deadline): a send
+    /// ordered first spends it on this wish; a refund ordered first removes it and the wish.
     function refund(uint256 tokenId) external nonReentrant returns (uint256 amount) {
         Receipt storage receipt = _receipts[tokenId];
         if (receipt.contributor != msg.sender) revert NotContributor(tokenId);
@@ -471,14 +472,13 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         return creditOf[tokenId].remaining;
     }
 
-    /// @notice Principal still available for the round's first send. At the refund deadline,
-    /// credit is reserved for its payer automatically. Work is bounded by 50 receipts.
+    /// @notice Unspent, unreclaimed principal available for an Open round's first send. Age does
+    /// not matter. Work is bounded by 50 receipts.
     function availableFunding(uint256 roundId) public view returns (uint256 amount) {
         Round storage r = _rounds[roundId];
         if (r.state != RoundState.Open) return 0;
         for (uint256 i; i < r.wishCount; ++i) {
-            Credit storage c = creditOf[r.firstToken + i];
-            if (block.timestamp < c.refundableAt) amount += c.remaining;
+            amount += creditOf[r.firstToken + i].remaining;
         }
     }
 
@@ -577,12 +577,11 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         _rounds[++openRound].firstToken = uint64(totalSupply() + 1);
     }
 
-    /// @dev FIFO within one round, skipping refunded and mature credit. Surplus never rolls over.
+    /// @dev FIFO within one round; refunded receipts hold zero. Surplus never rolls over.
     function _spendCredit(uint256 roundId, uint256 amount) private {
         Round storage r = _rounds[roundId];
         for (uint256 i; amount != 0 && i < r.wishCount; ++i) {
             Credit storage c = creditOf[r.firstToken + i];
-            if (block.timestamp >= c.refundableAt) continue;
             uint256 take = c.remaining < amount ? c.remaining : amount;
             // Both subtractions are bounded by the minimum above.
             unchecked {

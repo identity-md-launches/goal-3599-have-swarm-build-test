@@ -64,6 +64,10 @@ contract FundingModelTest is LifecycleFixture {
         require(imd.allowance(address(site), address(intake)) == 0, "approval remained");
     }
 
+    function unspent() private view returns (uint256 sum) {
+        for (uint256 i; i < entries.length; ++i) sum += entries[i].amount - entries[i].spent - entries[i].refunded;
+    }
+
     function donate(uint256 entropy) private {
         uint256 amount = entropy % (0.7 ether);
         vm.prank(ALICE);
@@ -118,16 +122,17 @@ contract FundingModelTest is LifecycleFixture {
             if (random(seed, i + 20) % 2 == 0) reclaim(i - 1, true, random(seed, i + 30));
         }
         uint256 freshCount = 2 + random(seed, 40) % 7;
-        uint256 freshFunds;
-        for (uint256 i; i < freshCount; ++i) freshFunds += add(random(seed, i + 50));
-        require(site.availableFunding(1) == freshFunds, "mature funding included");
-        uint256 quote = 1 + random(seed, 60) % freshFunds;
+        for (uint256 i; i < freshCount; ++i) add(random(seed, i + 50));
+        uint256 funds = unspent();
+        require(site.availableFunding(1) == funds, "unreclaimed credit pools at any age");
+        uint256 quote = 1 + random(seed, 60) % funds;
         intake.setPrice(OPEN, address(imd), quote);
         intake.setPrice(CONTINUE, address(imd), quote);
         require(site.dispatch(), "model send");
         uint256 left = quote;
-        for (uint256 i = oldCount; i < entries.length && left != 0; ++i) {
-            uint256 used = left < entries[i].amount ? left : entries[i].amount;
+        for (uint256 i; i < entries.length && left != 0; ++i) {
+            uint256 credit = entries[i].amount - entries[i].refunded;
+            uint256 used = left < credit ? left : credit;
             entries[i].spent = used;
             left -= used;
         }
@@ -169,17 +174,17 @@ contract FundingModelTest is LifecycleFixture {
         for (uint256 i; i < oldCount; ++i) {
             if (random(seed, i + 100) % 2 == 0) reclaim(i, true, random(seed, i + 200));
         }
-        uint256 freshFunds;
-        for (uint256 i = oldCount; i < 50; ++i) freshFunds += add(random(seed, i + 300));
+        for (uint256 i = oldCount; i < 50; ++i) add(random(seed, i + 300));
+        uint256 funds = unspent(); // only first-round entries exist so far
         uint256 later = 1 + random(seed, 400) % 51;
         for (uint256 i; i < later; ++i) add(random(seed, i + 500));
         require(site.nextRound() == 1 && site.openRound() == 2 + later / 50, "queue rollover");
         uint256 shortfall = 1 + random(seed, 600) % (0.7 ether);
-        intake.setPrice(OPEN, address(imd), freshFunds + shortfall);
+        intake.setPrice(OPEN, address(imd), funds + shortfall);
         vm.prank(SPONSOR);
         site.fundShortfall(1, shortfall);
         sponsored = shortfall;
-        for (uint256 i = oldCount; i < 50; ++i) entries[i].spent = entries[i].amount;
+        for (uint256 i; i < 50; ++i) entries[i].spent = entries[i].amount - entries[i].refunded;
         require(site.nextRound() == 2, "shortfall dequeued more than one");
         donate(random(seed, 601));
         success(site.attempt(1).requestId, document(JOB1));
