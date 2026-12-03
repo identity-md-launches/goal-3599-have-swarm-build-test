@@ -150,7 +150,7 @@ contract ChangemeTest {
 
     // ------------------------------------------------------------------ batches and surplus
 
-    function test_BatchCrossingDispatchesAtQuoteAndCarriesSurplus() public {
+    function test_BatchCrossingDispatchesAtQuoteAndRetainsAttributedSurplus() public {
         (, bool s1) = _contribute(ALICE, "more blue", 0.1 ether, PRICE);
         (, bool s2) = _contribute(BOB, "a cat in the corner", 0.1 ether, PRICE);
         (, bool s3) = _contribute(CAROL, "big letters", 0.2 ether, PRICE);
@@ -159,7 +159,7 @@ contract ChangemeTest {
         _eq(c.activeAttempt(), 0, "idle");
         (, bool s4) = _contribute(BOB, "and a sun", 0.3 ether, PRICE);
         _ok(s4, "threshold crossing sends");
-        _eq(c.openPool(), 0.2 ether, "surplus carried to next round");
+        _eq(c.openPool(), 0.2 ether, "surplus retained");
         _eq(c.round(1).contributed, 0.7 ether, "round contributed");
         _eq(c.round(1).wishCount, 4, "four wishes");
         _eq(c.totalSpent(), PRICE, "spent exactly the quote");
@@ -171,7 +171,7 @@ contract ChangemeTest {
         _accountingHolds();
     }
 
-    function test_BelowMinimumInvalidWishAndFullRoundRevert() public {
+    function test_BelowMinimumInvalidWishAndFullRoundRollsOver() public {
         _give(ALICE, 1 ether);
         vm.prank(ALICE);
         vm.expectRevert(abi.encodeWithSelector(Changeme.AmountBelowMinimum.selector, 0.1 ether - 1, 0.1 ether));
@@ -184,10 +184,9 @@ contract ChangemeTest {
         for (uint256 i; i < 50; ++i) {
             _contribute(BOB, "queued wish", 0.1 ether, PRICE);
         }
-        _give(CAROL, 0.1 ether);
-        vm.prank(CAROL);
-        vm.expectRevert(abi.encodeWithSelector(Changeme.RoundFull.selector, 2));
-        c.contribute("one too many", 0.1 ether, PRICE);
+        (uint256 id, bool sent) = _contribute(CAROL, "one more", 0.1 ether, PRICE);
+        _ok(!sent, "pending build still holds slot");
+        _eq(c.roundOf(id), 3, "full round rolls over");
     }
 
     // ------------------------------------------------------------------ concurrency and serialization

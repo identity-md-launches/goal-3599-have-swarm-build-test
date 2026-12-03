@@ -10,7 +10,7 @@ import {ChangeReceipt} from "./receipt/ChangeReceipt.sol";
 
 /// @title changeme
 /// @notice A website owned by this contract. Anyone adds a short wish and pays IMD; every
-/// contribution mints a CHANGE receipt. When the open round's pool covers the live Intake quote
+/// contribution mints a CHANGE receipt. When the oldest waiting round can cover the live Intake quote
 /// (and no build is running) the round is sent to the IMD swarm as one rebuild. Every attempt,
 /// round and successful version is kept on-chain forever.
 /// @dev One immutable, ownerless contract: no owner, admin, proxy, pause, fee, ERC-20 or pool.
@@ -36,7 +36,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     // ------------------------------------------------------------------ types
 
     enum RoundState {
-        Open, // collecting wishes (only the newest round)
+        Open, // waiting to be sent (only the newest round can collect wishes)
         Sent, // an attempt for it is pending or awaiting retry/skip
         Built, // an attempt succeeded: it is a version
         Skipped // abandoned by skip(); its wishes stay in the archive
@@ -66,7 +66,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         uint32 attemptCount;
         uint64 lastAttempt;
         uint64 version; // nonzero once built
-        uint128 contributed; // IMD paid by this round's contributors
+        uint256 contributed; // IMD paid by this round's contributors
     }
 
     struct Attempt {
@@ -75,13 +75,14 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         AttemptStatus status;
         bool continuation; // job.continue (true) or job.open (false)
         bool parentProven; // parent came from on-chain proof (false: caller supplied it)
-        address sponsor; // zero: paid from the contributors' pool; else the caller who paid
+        address sponsor; // zero for contributor-only payment; otherwise the retry or shortfall payer
         // slot 2
         uint40 sentAt;
         uint40 settledAt;
-        uint128 paid;
+        // slot 3
+        uint256 paid;
+        // slots 4..
         uint8 failureStatus;
-        // slots 3..
         bytes32 requestId;
         bytes32 resultHash;
         bytes32 failureReason;
@@ -93,7 +94,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     error Reentrancy();
     error AmountBelowMinimum(uint256 amount, uint256 minimum);
-    error RoundFull(uint256 round);
+    error ShortfallUnavailable();
     error PullFailed();
     error PriceAboveMax(uint256 price, uint256 maxPrice);
     error PriceUnavailable(bytes32 action);
@@ -117,6 +118,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     event Contributed(
         uint256 indexed round, uint256 indexed tokenId, address indexed contributor, uint256 amount, string wish
     );
+    event ShortfallFunded(uint256 indexed round, address indexed sponsor, uint256 amount);
     event RoundSent(
         uint256 indexed round,
         uint256 indexed attemptId,
@@ -148,7 +150,9 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     /// @notice Round currently collecting wishes. Rounds are numbered from 1.
     uint256 public openRound;
-    /// @notice Unspent IMD held for the open round and later rounds (never part of a spent attempt).
+    /// @notice Oldest waiting round, or the empty collecting tail when nothing is queued.
+    uint256 public nextRound;
+    /// @notice Total unspent contributions across all rounds, including archived rounds.
     uint256 public openPool;
     /// @notice Attempt waiting for a callback or for retry/skip; zero when idle.
     uint256 public activeAttempt;
@@ -170,6 +174,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     uint256 public totalSpent;
 
     mapping(uint256 => Round) private _rounds;
+    mapping(uint256 => uint256) private _receiptEnd; // inclusive principal endpoint in mint order
+    mapping(uint256 => uint256) private _roundSpent; // only the contribution-funded portion
     mapping(uint256 => Attempt) private _attempts;
     mapping(uint256 => uint256) private _versionAttempt;
     /// @notice Intake request id to attempt id (zero: not ours).
@@ -184,6 +190,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     constructor() {
         openRound = 1;
+        nextRound = 1;
         _rounds[1].firstToken = 1;
     }
 
@@ -203,23 +210,31 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         if (amount < MIN_ENTRY) revert AmountBelowMinimum(amount, MIN_ENTRY);
         uint256 roundId = openRound;
         Round storage r = _rounds[roundId];
-        if (r.wishCount >= MAX_ROUND_WISHES) revert RoundFull(roundId);
 
         _pull(msg.sender, amount);
         openPool += amount;
         totalContributed += amount;
-        r.contributed += uint128(amount);
+        r.contributed += amount;
         r.wishCount += 1;
         tokenId = _mintReceipt(msg.sender, wish, roundId, amount);
+        _receiptEnd[tokenId] = r.contributed;
         emit Contributed(roundId, tokenId, msg.sender, amount, wish);
+        if (r.wishCount == MAX_ROUND_WISHES) _advanceTail();
 
-        sent = _tryDispatch(maxPrice);
+        if (roundId == nextRound) sent = _dispatch(maxPrice, false);
     }
 
-    /// @notice Send the open round from the pool if it is idle, the head is known and the pool
-    /// covers the live quote. Anyone may call; it spends only pooled contributions.
+    /// @notice Send the oldest waiting round if its own funds cover the live quote and the head is ready.
     function dispatch() external nonReentrant returns (bool sent) {
-        return _tryDispatch(type(uint256).max);
+        return _dispatch(type(uint256).max, false);
+    }
+
+    /// @notice Pay the exact live shortfall for the oldest full round and send it atomically.
+    /// The payer receives no receipt because this payment adds no wish.
+    /// @param roundId Expected oldest waiting round, to bind consent to one batch.
+    /// @param maxShortfall Maximum extra IMD the caller authorizes, in wei.
+    function fundShortfall(uint256 roundId, uint256 maxShortfall) external nonReentrant {
+        if (roundId != nextRound || !_dispatch(maxShortfall, true)) revert ShortfallUnavailable();
     }
 
     // ================================================================== recovery
@@ -228,8 +243,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     /// (a) the active attempt was sent at least RECOVERY_DELAY ago and has not succeeded (pending,
     ///     refused or failed alike: liveness-4): the same round is sent again; or
     /// (b) nothing is running but the project head is unknown (including a success still unproven
-    ///     RECOVERY_DELAY after settlement),
-    ///     or the open round is full and the pool cannot cover the quote: the open round is sent.
+    ///     RECOVERY_DELAY after settlement): the oldest waiting round is sent.
     /// Contributors are never charged again. `parentJobId` must be empty unless the head is
     /// unknown; then pass the project's newest job id (empty opens a new project, only allowed
     /// before any version exists). With an unknown head the attempt is a recovery candidate
@@ -237,7 +251,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     /// sponsor may add a candidate at once, and the first candidate whose success reaches this
     /// contract becomes the version. A wrong parent risks only the caller's payment.
     function retry(string calldata parentJobId, uint256 maxPrice) external nonReentrant returns (uint256 attemptId) {
-        (HeadMode mode, string memory parent, bool proven) = _head();
+        (HeadMode mode, string memory parent) = _head();
         if (mode == HeadMode.NeedsProof) revert HeadNeedsProof(headAttempt);
         bool headUnknown = mode == HeadMode.Unknown;
         if (headUnknown) {
@@ -252,7 +266,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
             revert ParentNotAccepted();
         }
 
-        bytes32 action = mode == HeadMode.Open ? IntakeBinding.JOB_OPEN : IntakeBinding.JOB_CONTINUE;
+        bool continuation = mode == HeadMode.Continue;
+        bytes32 action = continuation ? IntakeBinding.JOB_CONTINUE : IntakeBinding.JOB_OPEN;
         (bool ok, uint256 price) = _livePrice(action);
         if (!ok) revert PriceUnavailable(action);
         if (price > maxPrice) revert PriceAboveMax(price, maxPrice);
@@ -266,19 +281,16 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
                 roundId = _attempts[active].round;
                 _closeActive(active);
             } else {
-                roundId = openRound;
-                uint256 count = _rounds[roundId].wishCount;
-                if (count == 0) revert EmptyRound(roundId);
-                // Idle: only when the head is unknown, or a full round's pool cannot pay the quote.
-                if (!headUnknown && !(count >= MAX_ROUND_WISHES && openPool < price)) revert RetryNotNeeded();
-                _sealOpenRound(0);
+                roundId = nextRound;
+                if (_rounds[roundId].wishCount == 0) revert EmptyRound(roundId);
+                if (!headUnknown) revert RetryNotNeeded();
+                _dequeue(roundId);
             }
             if (headUnknown) recoveringRound = roundId;
         }
         _pull(msg.sender, price);
         totalSponsored += price;
-        // `proven` is false exactly when the head is unknown: the attempt is then a candidate.
-        attemptId = _send(roundId, mode == HeadMode.Continue, parent, proven, price, msg.sender);
+        attemptId = _send(roundId, continuation, parent, !headUnknown, price, msg.sender);
         if (headUnknown) newestCandidate = attemptId;
     }
 
@@ -303,7 +315,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         }
         _rounds[roundId].state = RoundState.Skipped;
         emit RoundSkipped(roundId, id, msg.sender);
-        _tryDispatch(type(uint256).max);
+        _dispatch(type(uint256).max, false);
     }
 
     /// @notice Prove the job id of a successful attempt with its exact result document
@@ -313,7 +325,16 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     /// document changes nothing; the head then falls back to caller-funded recovery RECOVERY_DELAY
     /// after settlement. The newest attempt's proven job becomes the parent of the next continuation
     /// and the waiting round is dispatched in the same call when the pool covers it. Anyone may call.
-    function proveJob(uint256 attemptId, bytes calldata resultDocument) external nonReentrant {
+    function proveJob(uint256 attemptId, bytes calldata resultDocument) external {
+        _proveJob(attemptId, resultDocument, true);
+    }
+
+    /// @notice Prove the job independently of ordering the next build.
+    function proveJobOnly(uint256 attemptId, bytes calldata resultDocument) external {
+        _proveJob(attemptId, resultDocument, false);
+    }
+
+    function _proveJob(uint256 attemptId, bytes calldata resultDocument, bool dispatchNext) private nonReentrant {
         Attempt storage a = _attempts[attemptId];
         if (a.status != AttemptStatus.Succeeded) revert NotSucceeded(attemptId);
         if (bytes(a.jobId).length != 0) revert AlreadyProven(attemptId);
@@ -323,7 +344,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         string memory jobId = _topLevelJobId(resultDocument);
         a.jobId = jobId;
         emit JobProven(attemptId, _rounds[a.round].version, jobId);
-        if (attemptId == headAttempt) _tryDispatch(type(uint256).max);
+        if (dispatchNext && attemptId == headAttempt) _dispatch(type(uint256).max, false);
     }
 
     // ================================================================== Intake callbacks
@@ -392,6 +413,17 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         return _rounds[roundId];
     }
 
+    /// @notice Unspent principal of this receipt, attributed to its original contributor.
+    /// Contributor-funded sends consume principal in receipt mint order within the round.
+    function unspentContribution(uint256 tokenId) external view returns (uint256) {
+        Receipt memory receipt = receiptOf(tokenId);
+        uint256 end = _receiptEnd[tokenId];
+        uint256 spent = _roundSpent[receipt.round];
+        if (spent >= end) return 0;
+        uint256 remainder = end - spent;
+        return remainder < receipt.paid ? remainder : receipt.paid;
+    }
+
     function attempt(uint256 attemptId) external view returns (Attempt memory) {
         if (attemptId == 0 || attemptId > attemptCount) revert UnknownAttempt(attemptId);
         return _attempts[attemptId];
@@ -423,34 +455,49 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     /// @notice How the next build names its parent, and that parent if known.
     function head() external view returns (HeadMode mode, string memory parentJobId) {
-        (mode, parentJobId,) = _head();
+        return _head();
     }
 
     // ================================================================== internals
 
-    function _tryDispatch(uint256 maxPrice) private returns (bool) {
+    function _dispatch(uint256 cap, bool topUp) private returns (bool) {
         if (activeAttempt != 0) return false;
-        uint256 roundId = openRound;
-        if (_rounds[roundId].wishCount == 0) return false;
-        (HeadMode mode, string memory parent,) = _head();
-        if (mode != HeadMode.Open && mode != HeadMode.Continue) return false;
-        bytes32 action = mode == HeadMode.Open ? IntakeBinding.JOB_OPEN : IntakeBinding.JOB_CONTINUE;
-        (bool ok, uint256 price) = _livePrice(action);
-        if (!ok || openPool < price) return false;
-        if (price > maxPrice) revert PriceAboveMax(price, maxPrice);
-        _sealOpenRound(price);
-        _send(roundId, mode == HeadMode.Continue, parent, true, price, address(0));
+        uint256 roundId = nextRound;
+        Round storage r = _rounds[roundId];
+        if (r.wishCount == 0 || (topUp && r.wishCount != MAX_ROUND_WISHES)) return false;
+        (HeadMode mode, string memory parent) = _head();
+        if (mode > HeadMode.Continue) return false;
+        bool continuation = mode == HeadMode.Continue;
+        (bool ok, uint256 price) = _livePrice(continuation ? IntakeBinding.JOB_CONTINUE : IntakeBinding.JOB_OPEN);
+        uint256 funds = r.contributed;
+        if (!ok || topUp != (price > funds)) return false;
+
+        address sponsor;
+        if (topUp) {
+            uint256 shortfall = price - funds;
+            if (shortfall > cap) revert PriceAboveMax(shortfall, cap);
+            sponsor = msg.sender;
+            _pull(sponsor, shortfall);
+            totalSponsored += shortfall;
+            emit ShortfallFunded(roundId, sponsor, shortfall);
+        } else {
+            if (price > cap) revert PriceAboveMax(price, cap);
+            funds = price;
+        }
+        _dequeue(roundId);
+        _roundSpent[roundId] = funds;
+        openPool -= funds;
+        _send(roundId, continuation, parent, true, price, sponsor);
         return true;
     }
 
-    /// @dev Closes the open round; `spend` leaves the pool and the remainder carries to the next round.
-    function _sealOpenRound(uint256 spend) private {
-        uint256 roundId = openRound;
-        openPool -= spend;
-        _rounds[roundId].state = RoundState.Sent;
-        uint256 next = roundId + 1;
-        openRound = next;
-        _rounds[next].firstToken = uint64(totalSupply() + 1);
+    function _dequeue(uint256 roundId) private {
+        if (roundId == openRound) _advanceTail();
+        nextRound = roundId + 1;
+    }
+
+    function _advanceTail() private {
+        _rounds[++openRound].firstToken = uint64(totalSupply() + 1);
     }
 
     function _send(
@@ -482,7 +529,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         a.parentProven = proven;
         a.sponsor = sponsor;
         a.sentAt = uint40(block.timestamp);
-        a.paid = uint128(price);
+        a.paid = price;
         a.parentJobId = parent;
         if (proven) {
             // Canonical: holds the single active slot and names the head. Candidates hold neither.
@@ -514,23 +561,23 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     /// @dev Derived from headAttempt (canonical builds are serialized); unknown while candidates run, and
     /// after a refused continuation if any candidate was ever sent.
-    function _head() private view returns (HeadMode mode, string memory parent, bool proven) {
-        if (recoveringRound != 0) return (HeadMode.Unknown, "", false);
+    function _head() private view returns (HeadMode mode, string memory parent) {
+        if (recoveringRound != 0) return (HeadMode.Unknown, "");
         uint256 last = headAttempt;
-        if (last == 0) return (HeadMode.Open, "", true);
+        if (last == 0) return (HeadMode.Open, "");
         Attempt storage a = _attempts[last];
         if (a.status == AttemptStatus.Succeeded) {
-            if (bytes(a.jobId).length != 0) return (HeadMode.Continue, a.jobId, true);
-            if (block.timestamp < uint256(a.settledAt) + RECOVERY_DELAY) return (HeadMode.NeedsProof, "", false);
+            if (bytes(a.jobId).length != 0) return (HeadMode.Continue, a.jobId);
+            if (block.timestamp < uint256(a.settledAt) + RECOVERY_DELAY) return (HeadMode.NeedsProof, "");
         }
         if (a.status == AttemptStatus.Refused && a.parentProven) {
             // Admission refused: no job was created, so the head is what this attempt named.
-            if (!a.continuation) return (HeadMode.Open, "", true);
+            if (!a.continuation) return (HeadMode.Open, "");
             // recovery-r3: once any candidate was sent, a job newer than this parent may exist, and the
             // refusal may be for that reason. Do not spend the pool on the same parent again.
-            if (newestCandidate == 0) return (HeadMode.Continue, a.parentJobId, true);
+            if (newestCandidate == 0) return (HeadMode.Continue, a.parentJobId);
         }
-        return (HeadMode.Unknown, "", false);
+        return (HeadMode.Unknown, "");
     }
 
     function _livePrice(bytes32 action) private view returns (bool ok, uint256 price) {

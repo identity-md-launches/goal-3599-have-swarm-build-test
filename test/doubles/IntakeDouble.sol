@@ -112,7 +112,7 @@ contract IntakeDouble is IIntake {
             if (!ok) revert ForwardFailed();
         } else {
             if (msg.value != 0) revert WrongValue(0, msg.value);
-            allowanceAtPull = IIMD(asset).allowance(msg.sender, address(this));
+            _observeAllowance(asset);
             // Real Intake uses SafeERC20, including support for optional return data.
             (bool ok, bytes memory result) = asset.call(abi.encodeCall(IIMD.transferFrom, (msg.sender, payTo, amount)));
             if (!ok) {
@@ -124,12 +124,20 @@ contract IntakeDouble is IIntake {
                 revert SafeERC20FailedOperation(asset);
             }
         }
+        _observeRequest(action, body, asset, amount);
+        emit Requested(requestId, msg.sender, action, body, callback.target, callback.selector, asset, amount);
+        if (onFailure != bytes4(0)) emit FailureHookSet(requestId, onFailure);
+    }
+
+    function _observeAllowance(address asset) internal virtual {
+        allowanceAtPull = IIMD(asset).allowance(msg.sender, address(this));
+    }
+
+    function _observeRequest(bytes32 action, bytes calldata body, address asset, uint256 amount) internal virtual {
         lastAction = action;
         lastBody = body;
         lastAsset = asset;
         lastAmount = amount;
-        emit Requested(requestId, msg.sender, action, body, callback.target, callback.selector, asset, amount);
-        if (onFailure != bytes4(0)) emit FailureHookSet(requestId, onFailure);
     }
 
     function complete(bytes32 requestId, uint8 status, bytes32 resultHash, string calldata uri, bytes calldata args)

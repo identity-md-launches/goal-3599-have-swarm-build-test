@@ -42,7 +42,7 @@ contract LifecyclePaymentsTest is LifecycleFixture {
         archivedWish(1, 4, 5, "add a cloud");
     }
 
-    function testLivePriceCapAndSurplusCarryIntoContinuation() public {
+    function testLivePriceCapAndSurplusStaysWithOriginalContribution() public {
         contribute(ALICE, "first", 0.4 ether, false);
         intake.setPrice(OPEN, address(imd), 0.6 ether);
         contribute(BOB, "second", MIN, false);
@@ -63,8 +63,12 @@ contract LifecyclePaymentsTest is LifecycleFixture {
         success(site.attempt(1).requestId, document(JOB1));
         require(!site.dispatch(), "dispatched without head proof");
         site.proveJob(1, document(JOB1));
+        require(site.activeAttempt() == 0 && site.openPool() == 0.3 ether, "old surplus funded next round");
+        require(site.unspentContribution(1) == MIN && site.unspentContribution(2) == MIN, "wrong surplus attribution");
+        require(site.unspentContribution(3) == MIN, "next wish was charged early");
+        contribute(BOB, "another", 0.2 ether, true);
         order(CONTINUE, 0.3 ether);
-        require(site.activeAttempt() == 2 && site.openPool() == 0, "carry did not fund continuation");
+        require(site.activeAttempt() == 2 && site.openPool() == 0.2 ether, "original surplus changed");
         same(site.attempt(2).parentJobId, JOB1);
     }
 
@@ -81,6 +85,7 @@ contract LifecyclePaymentsTest is LifecycleFixture {
         uint256 total;
         uint256 spent;
         uint256 pendingRound = 1;
+        uint256 roundFunds;
         string memory parent = JOB1;
         for (uint256 i; i < 12; ++i) {
             uint256 random = uint256(keccak256(abi.encode(entropy, i)));
@@ -91,7 +96,8 @@ contract LifecyclePaymentsTest is LifecycleFixture {
 
             address payer = i % 2 == 0 ? ALICE : BOB;
             total += amount;
-            bool sent = total - spent >= quote;
+            roundFunds += amount;
+            bool sent = roundFunds >= quote;
             contribute(payer, "keep changing", amount, sent);
             require(site.totalSupply() == i + 1 && site.roundOf(i + 1) == pendingRound, "receipt sequence");
             if (sent) {
@@ -105,6 +111,7 @@ contract LifecyclePaymentsTest is LifecycleFixture {
                 success(site.attempt(attemptId).requestId, doc);
                 site.proveJob(attemptId, doc);
                 ++pendingRound;
+                roundFunds = 0;
             }
 
             require(site.totalContributed() == total && site.totalSpent() == spent, "model totals");

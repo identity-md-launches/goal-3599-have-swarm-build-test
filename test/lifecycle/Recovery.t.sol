@@ -202,7 +202,7 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         // The API's newest job can differ from the old result document's job.
         require(sponsoredRetry(JOB2, PRICE) == 2, "recovery retry");
         bytes32 second = site.attempt(2).requestId;
-        contribute(ALICE, "add wind", MIN, false);
+        contribute(ALICE, "add wind", PRICE, false);
         // Hold pooled dispatch while proving the newer job, so the old proof can be
         // checked against both a pending retry and an idle, proven newer head.
         intake.setPrice(CONTINUE, address(imd), PRICE + 2 * MIN);
@@ -249,9 +249,7 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         for (uint256 i; i < count; ++i) {
             contribute(BOB, "add sun", MIN, false);
         }
-        vm.prank(BOB);
-        vm.expectRevert(abi.encodeWithSelector(Changeme.RoundFull.selector, 2));
-        site.contribute("one more", MIN, PRICE);
+        contribute(BOB, "one more", MIN, false);
         uint256 readyAt = uint256(site.attempt(1).settledAt) + site.RECOVERY_DELAY();
         vm.warp(readyAt - 1);
         vm.expectRevert(abi.encodeWithSelector(Changeme.HeadNeedsProof.selector, 1));
@@ -263,17 +261,17 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         require(sponsoredRetry(JOB1, PRICE) == 2, "full open round did not recover");
         require(site.openRound() == 3 && site.recoveringRound() == 2 && site.activeAttempt() == 0, "full round not sealed");
         require(site.round(2).wishCount == count && site.round(2).attemptCount == 1, "full round altered");
-        require(site.openPool() == count * MIN && site.totalSupply() == count + 1, "pool or receipts changed");
-        require(imd.balanceOf(BOB) == 100 ether - count * MIN, "full batch charged again");
+        require(site.openPool() == (count + 1) * MIN && site.totalSupply() == count + 2, "pool or receipts changed");
+        require(imd.balanceOf(BOB) == 100 ether - (count + 1) * MIN, "full batch charged again");
         for (uint256 i; i < count; ++i) {
             archivedWish(2, i, i + 2, "add sun");
         }
-        contribute(ALICE, "add wind", MIN, false);
+        contribute(ALICE, "add wind", PRICE - MIN, false);
         bytes32 second = site.attempt(2).requestId;
         success(second, document(JOB2));
         site.proveJob(2, document(JOB2));
         require(site.activeAttempt() == 3 && site.attempt(3).round == 3, "next round did not dispatch");
-        require(site.openPool() == (count + 1) * MIN - PRICE, "surplus carry changed");
+        require(site.openPool() == count * MIN, "sponsored round principal changed");
         same(site.attempt(3).parentJobId, JOB2);
         version(2, 2, 2, second, JOB2);
         order(CONTINUE, PRICE);

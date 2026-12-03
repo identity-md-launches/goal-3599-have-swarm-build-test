@@ -322,7 +322,7 @@ contract ProofBoundaryTest is LifecycleFixture {
         vm.warp(site.attempt(1).settledAt + DELAY);
         vm.prank(SPONSOR);
         site.retry(JB, type(uint256).max); // attempt 2 names JB (caller's risk)
-        contribute(ALICE, "add stars", MIN, false); // next round waits behind attempt 2
+        contribute(ALICE, "add stars", PRICE, false); // next round waits behind attempt 2
         uint256 pool = site.openPool();
         site.proveJob(1, doc); // older attempt: recorded, no dispatch, head unchanged
         same(site.attempt(1).jobId, JA);

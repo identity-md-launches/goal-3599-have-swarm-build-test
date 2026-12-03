@@ -33,7 +33,7 @@ abstract contract LifecycleFixture {
 
     Changeme internal site;
 
-    function setUp() public {
+    function setUp() public virtual {
         vm.chainId(1);
         vm.warp(2 days);
         vm.etch(address(imd), type(IMDDouble).runtimeCode);
