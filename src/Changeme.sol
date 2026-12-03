@@ -24,8 +24,10 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     uint256 public constant MAX_ROUND_WISHES = WishOrders.MAX_WISHES;
     /// @notice Delay before recovering a silent attempt or an unproven success.
     uint256 public constant RECOVERY_DELAY = 1 days;
-    /// @notice Largest result document `proveJob` accepts (bounds calldata scanning).
-    uint256 public constant MAX_RESULT_DOC_BYTES = 262_144;
+    /// @notice Largest result document `proveJob` accepts (bounds calldata scanning and proof gas).
+    uint256 public constant MAX_RESULT_DOC_BYTES = 16_384;
+    /// @notice Deepest JSON nesting `proveJob` accepts.
+    uint256 public constant MAX_JSON_DEPTH = 64;
 
     // ------------------------------------------------------------------ types
 
@@ -274,8 +276,12 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     }
 
     /// @notice Prove the job id of a successful attempt with its exact result document
-    /// (keccak256 equals the callback's resultHash). Reads the document's top-level "jobId".
-    /// The newest attempt's proven job becomes the parent of the next continuation. Anyone may call.
+    /// (keccak256 equals the callback's resultHash). Reads the document's top-level "jobId" with a
+    /// strict, conservative JSON scan (at most MAX_RESULT_DOC_BYTES bytes and MAX_JSON_DEPTH levels;
+    /// escaped root keys, duplicate root "jobId" and non-literal UUIDs are rejected). A rejected
+    /// document changes nothing; the head then falls back to caller-funded recovery RECOVERY_DELAY
+    /// after settlement. The newest attempt's proven job becomes the parent of the next continuation
+    /// and the waiting round is dispatched in the same call when the pool covers it. Anyone may call.
     function proveJob(uint256 attemptId, bytes calldata resultDocument) external nonReentrant {
         Attempt storage a = _attempts[attemptId];
         if (a.status != AttemptStatus.Succeeded) revert NotSucceeded(attemptId);
@@ -487,72 +493,163 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         if (token.balanceOf(address(this)) != before + amount) revert PullFailed();
     }
 
-    /// @dev Returns the string value of the root object's own "jobId" member (nested ones ignored).
+    /// @dev Strict validating JSON scan of the whole document (bounded by MAX_RESULT_DOC_BYTES and
+    /// MAX_JSON_DEPTH). Returns the root object's own "jobId" string. Conservative by design: the root
+    /// value must be an object; delimiters must match by type; strings reject raw control bytes and
+    /// invalid escapes; any root key containing a backslash escape is rejected (so no escaped alias can
+    /// name "jobId"); a duplicate root "jobId" is rejected; the value must be a literal 36-byte lowercase
+    /// UUID string. Nested members are validated but otherwise ignored. Number grammar is checked by
+    /// character class only. Reads past the end yield 0x00, which no rule accepts.
     function _topLevelJobId(bytes calldata d) private pure returns (string memory jobId) {
-        uint256 n = d.length;
-        uint256 i;
-        while (i < n && _ws(d[i])) ++i;
-        if (i >= n || d[i] != "{") revert BadResultDocument();
-        uint256 depth;
-        bool expectKey;
-        bool found;
-        for (; i < n; ++i) {
-            bytes1 c = d[i];
-            if (c == '"') {
-                uint256 s = i + 1;
-                uint256 j = s;
-                while (j < n && d[j] != '"') {
-                    j += d[j] == "\\" ? 2 : 1;
+        uint256 pos;
+        uint256 maxDepth = MAX_JSON_DEPTH;
+        assembly ("memory-safe") {
+            function ch(q, e) -> c {
+                if lt(q, e) { c := byte(0, calldataload(q)) }
+            }
+            function skip(q, e) -> r {
+                for { r := q } lt(r, e) { r := add(r, 1) } {
+                    if iszero(and(shr(byte(0, calldataload(r)), 0x100002600), 1)) { leave }
                 }
-                if (j >= n) revert BadResultDocument();
-                if (depth == 1 && expectKey) {
-                    expectKey = false;
-                    if (j - s == 5 && keccak256(d[s:j]) == keccak256("jobId")) {
-                        if (found) revert BadResultDocument();
-                        uint256 k = j + 1;
-                        while (k < n && _ws(d[k])) ++k;
-                        if (k >= n || d[k] != ":") revert BadResultDocument();
-                        ++k;
-                        while (k < n && _ws(d[k])) ++k;
-                        if (k + 37 >= n || d[k] != '"' || d[k + 37] != '"') revert BadResultDocument();
-                        jobId = string(d[k + 1:k + 37]);
-                        _requireUuid(bytes(jobId));
-                        found = true;
+            }
+            // q at the opening quote; r = index after the closing quote, 0 if invalid
+            function str(q, e) -> r, esc {
+                for { q := add(q, 1) } lt(q, e) { q := add(q, 1) } {
+                    // skip 32 plain bytes at a time (none is a quote, backslash or control byte)
+                    for {} iszero(gt(add(q, 32), e)) { q := add(q, 32) } {
+                        let w := calldataload(q)
+                        let x := xor(w, 0x2222222222222222222222222222222222222222222222222222222222222222)
+                        let y := xor(w, 0x5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c)
+                        if and(
+                            or(
+                                or(and(sub(x, 0x0101010101010101010101010101010101010101010101010101010101010101), not(x)), and(sub(y, 0x0101010101010101010101010101010101010101010101010101010101010101), not(y))),
+                                and(sub(w, 0x2020202020202020202020202020202020202020202020202020202020202020), not(w))
+                            ),
+                            0x8080808080808080808080808080808080808080808080808080808080808080
+                        ) { break }
+                    }
+                    if iszero(lt(q, e)) { break }
+                    let c := byte(0, calldataload(q))
+                    if gt(c, 0x5c) { continue }
+                    if eq(c, 0x22) {
+                        r := add(q, 1)
+                        leave
+                    }
+                    if lt(c, 0x20) { leave }
+                    if eq(c, 0x5c) {
+                        esc := 1
+                        q := add(q, 1)
+                        c := ch(q, e)
+                        switch c
+                        case 0x75 {
+                            for { let k := 0 } lt(k, 4) { k := add(k, 1) } {
+                                q := add(q, 1)
+                                if iszero(and(shr(ch(q, e), 0x7e0000007e03ff000000000000), 1)) { leave }
+                            }
+                        }
+                        default { if iszero(and(shr(c, 0x144044100000000000800400000000), 1)) { leave } }
                     }
                 }
-                i = j;
-            } else if (c == "{" || c == "[") {
-                ++depth;
-                if (depth == 1) expectKey = true;
-            } else if (c == "}" || c == "]") {
-                if (depth == 0) revert BadResultDocument();
-                --depth;
-                if (depth == 0) {
-                    // Root object closed: only whitespace may follow.
-                    for (uint256 t = i + 1; t < n; ++t) {
-                        if (!_ws(d[t])) revert BadResultDocument();
-                    }
-                    break;
+            }
+            // true, false, null or a number; r = index after it, 0 if invalid
+            function scalar(q, e) -> r {
+                let c := ch(q, e)
+                if or(eq(c, 0x74), eq(c, 0x6e)) {
+                    let w := shr(224, calldataload(q))
+                    if and(lt(add(q, 3), e), or(eq(w, 0x74727565), eq(w, 0x6e756c6c))) { r := add(q, 4) }
+                    leave
                 }
-            } else if (c == "," && depth == 1) {
-                expectKey = true;
+                if eq(c, 0x66) {
+                    if and(lt(add(q, 4), e), eq(shr(216, calldataload(q)), 0x66616c7365)) { r := add(q, 5) }
+                    leave
+                }
+                if iszero(and(shr(c, 0x3ff200000000000), 1)) { leave }
+                for { r := add(q, 1) } and(shr(ch(r, e), 0x200000002003ff680000000000), 1) {} { r := add(r, 1) }
             }
+            // calldata index of the root jobId value's first byte, or 0 if the document is rejected
+            function parse(p, e, maxDepth_) -> result {
+                let q := skip(p, e)
+                if iszero(eq(ch(q, e), 0x7b)) { leave }
+                let found := 0
+                let depth := 0
+                let arrays := 0 // bit k set: level k is an array
+                let state := 0 // 0 value, 1 value or close-array, 2 key, 3 key or close-object, 4 comma or close
+                for {} 1 {} {
+                    q := skip(q, e)
+                    let c := ch(q, e)
+                    let inArr := and(shr(depth, arrays), 1)
+                    if or(
+                        or(and(eq(state, 1), eq(c, 0x5d)), and(eq(state, 3), eq(c, 0x7d))),
+                        and(eq(state, 4), or(and(eq(c, 0x5d), inArr), and(eq(c, 0x7d), iszero(inArr))))
+                    ) {
+                        q := add(q, 1)
+                        state := 4
+                        depth := sub(depth, 1)
+                        if iszero(depth) { break }
+                        continue
+                    }
+                    if eq(state, 4) {
+                        if iszero(eq(c, 0x2c)) { leave }
+                        q := add(q, 1)
+                        state := mul(iszero(inArr), 2)
+                        continue
+                    }
+                    if lt(state, 2) {
+                        if or(eq(c, 0x7b), eq(c, 0x5b)) {
+                            depth := add(depth, 1)
+                            if gt(depth, maxDepth_) { leave }
+                            switch c
+                            case 0x5b {
+                                arrays := or(arrays, shl(depth, 1))
+                                state := 1
+                            }
+                            default {
+                                arrays := and(arrays, not(shl(depth, 1)))
+                                state := 3
+                            }
+                            q := add(q, 1)
+                            continue
+                        }
+                        state := 4
+                        switch c
+                        case 0x22 {
+                            let unused
+                            q, unused := str(q, e)
+                        }
+                        default { q := scalar(q, e) }
+                        if iszero(q) { leave }
+                        continue
+                    }
+                    // a key
+                    if iszero(eq(c, 0x22)) { leave }
+                    let r, esc := str(q, e)
+                    if iszero(r) { leave }
+                    let s := add(q, 1)
+                    q := skip(r, e)
+                    if iszero(eq(ch(q, e), 0x3a)) { leave }
+                    q := add(q, 1)
+                    state := 0
+                    if eq(depth, 1) {
+                        if esc { leave } // escaped root keys are never trusted
+                        if and(eq(sub(r, s), 6), eq(shr(216, calldataload(s)), 0x6a6f624964)) {
+                            if found { leave } // duplicate root "jobId"
+                            q := skip(q, e)
+                            if iszero(and(eq(ch(q, e), 0x22), eq(ch(add(q, 37), e), 0x22))) { leave }
+                            found := add(q, 1)
+                            q := add(q, 38)
+                            state := 4
+                        }
+                    }
+                }
+                // root object closed: only whitespace may follow
+                if eq(skip(q, e), e) { result := found }
+            }
+            pos := parse(d.offset, add(d.offset, d.length), maxDepth)
+            if pos { pos := sub(pos, d.offset) } // relative; a jobId value never starts at index 0
         }
-        if (depth != 0 || !found) revert BadResultDocument();
+        if (pos == 0) revert BadResultDocument();
+        jobId = string(d[pos:pos + 36]);
+        if (!WishOrders.isJobId(bytes(jobId))) revert BadResultDocument();
     }
 
-    function _requireUuid(bytes memory v) private pure {
-        for (uint256 i; i < 36; ++i) {
-            bytes1 c = v[i];
-            if (i == 8 || i == 13 || i == 18 || i == 23) {
-                if (c != "-") revert BadResultDocument();
-            } else if (!((c >= "0" && c <= "9") || (c >= "a" && c <= "f"))) {
-                revert BadResultDocument();
-            }
-        }
-    }
-
-    function _ws(bytes1 c) private pure returns (bool) {
-        return c == " " || c == "\n" || c == "\r" || c == "\t";
-    }
 }

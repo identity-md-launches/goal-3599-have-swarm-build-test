@@ -52,7 +52,8 @@ library WishOrders {
         return (IntakeBinding.JOB_CONTINUE, body);
     }
 
-    /// @dev Returns an already JSON-escaped objective. Raw wishes cannot contain line breaks or brackets.
+    /// @dev Returns an already JSON-escaped objective. Raw wishes cannot contain line breaks, brackets or
+    /// backslashes; the only byte needing an escape is the double quote.
     function _objective(string[] memory wishes) private pure returns (bytes memory objective) {
         if (wishes.length == 0 || wishes.length > MAX_WISHES) revert InvalidWishCount(wishes.length);
 
@@ -97,7 +98,7 @@ library WishOrders {
     }
 
     function _needsEscape(bytes1 character) private pure returns (bool) {
-        return character == '"' || character == "\\";
+        return character == '"';
     }
 
     function _digit(bytes1 character) private pure returns (bool) {
@@ -105,15 +106,21 @@ library WishOrders {
     }
 
     function _validateParent(bytes memory parent) private pure {
-        if (parent.length != 36) revert InvalidParentJobId();
+        if (!isJobId(parent)) revert InvalidParentJobId();
+    }
+
+    /// @notice True for a 36-byte lowercase hyphenated UUID (the only accepted job id shape).
+    function isJobId(bytes memory v) internal pure returns (bool) {
+        if (v.length != 36) return false;
         for (uint256 i; i < 36; ++i) {
-            bytes1 character = parent[i];
+            bytes1 character = v[i];
             if (i == 8 || i == 13 || i == 18 || i == 23) {
-                if (character != "-") revert InvalidParentJobId();
+                if (character != "-") return false;
             } else if (!_digit(character) && (character < "a" || character > "f")) {
-                revert InvalidParentJobId();
+                return false;
             }
         }
+        return true;
     }
 
     function _copy(bytes memory target, uint256 cursor, bytes memory source) private pure returns (uint256) {

@@ -13,9 +13,9 @@ Use the returned action for `IntakeBinding.price(action)` and pass the pair to `
 Each request takes 1–50 wishes. The controller can use `MAX_WISHES` to bound round accumulation before taking a contribution. Each wish takes 1–140 bytes inclusive (`MAX_WISH_BYTES`) and must contain at least one ASCII lowercase letter or digit. The allowlist consists of lowercase ASCII letters, digits, ASCII space and these punctuation bytes:
 
 ```text
-. , ! ? ' - : ; ( ) " \
+. , ! ? ' - : ; ( ) "
 ```
 
-The objective has a fixed design and safety brief followed by a `[WISHES]` block with one wish per line. Raw wishes cannot contain brackets or line breaks. The encoder escapes quotes and backslashes in the JSON string, so even a literal backslash followed by `n` stays on the same wish line after JSON decoding. The brief limits wishes to visible page content and excludes wallet connections, signing prompts and forms asking for keys or passwords. The brief guides the builder. The host's iframe sandbox remains a separate runtime boundary.
+The objective has a fixed design and safety brief followed by a `[WISHES]` block with one wish per line. Raw wishes cannot contain brackets or line breaks. Backslashes are rejected (finding receipt-1), so no wish can spell a JSON escape such as `\n` or `\u0062`; the only byte the encoder escapes is the double quote, written as `\"`. The brief limits wishes to visible page content and excludes wallet connections, signing prompts and forms asking for keys or passwords. The brief guides the builder. The host's iframe sandbox remains a separate runtime boundary.
 
 The worst-case valid wish expands to 279 bytes in JSON because its required letter or digit occupies one byte. Each delimiter newline takes two bytes in JSON. Both request variants fit the binding's 16,384-byte body limit at the maximum wish count.

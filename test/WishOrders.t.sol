@@ -32,14 +32,14 @@ contract WishOrdersTest {
         string[] memory wishes = new string[](3);
         wishes[0] = "1 small moon";
         wishes[1] = 'write "hello"';
-        wishes[2] = "a literal \\n";
+        wishes[2] = "a literal n: (ok)";
         (bytes32 action, bytes memory body) = WishOrders.continueFrom(HEAD, wishes);
         require(action == bytes32("job.continue@job-1"), "continue action");
         _assertBody(
             body,
             abi.encodePacked(
                 OBJECTIVE_START,
-                '1 small moon\\nwrite \\"hello\\"\\na literal \\\\n\\n[/WISHES]","ipfs":true,'
+                '1 small moon\\nwrite \\"hello\\"\\na literal n: (ok)\\n[/WISHES]","ipfs":true,'
                 '"parentJobId":"12345678-abcd-4ef0-8123-456789abcdef"}'
             )
         );
@@ -48,7 +48,7 @@ contract WishOrdersTest {
     function testMinimumLengthAndAllowedPunctuation() external pure {
         WishOrders.validateWish("0");
         WishOrders.validateWish("a");
-        WishOrders.validateWish("a .,!?'-:;()\"\\");
+        WishOrders.validateWish("a .,!?'-:;()\"");
     }
 
     function testRejectsEmptyAndOversizedWishes() external {
@@ -62,7 +62,7 @@ contract WishOrdersTest {
         VM.expectRevert(WishOrders.EmptyWish.selector);
         this.validate("   ");
         VM.expectRevert(WishOrders.EmptyWish.selector);
-        this.validate(" .!? \"\\");
+        this.validate(" .!? \"'-:;(),");
     }
 
     function testRejectsInvalidBytesAndRevalidatesOnEncode() external {
@@ -106,6 +106,46 @@ contract WishOrdersTest {
         require(continuationBody.length <= IntakeBinding.MAX_BODY_BYTES, "continuation body too large");
     }
 
+    /// @dev receipt-1: a backslash is never an accepted wish byte (it was escaped before).
+    function testRejectsBackslashWishes() external {
+        VM.expectRevert(abi.encodeWithSelector(WishOrders.InvalidWishByte.selector, 1, bytes1(0x5c)));
+        this.validate("a\\nb");
+        VM.expectRevert(abi.encodeWithSelector(WishOrders.InvalidWishByte.selector, 0, bytes1(0x5c)));
+        this.validate("\\u0062");
+        VM.expectRevert(abi.encodeWithSelector(WishOrders.InvalidWishByte.selector, 4, bytes1(0x5c)));
+        this.encodeOpen(_single('ab"c\\'));
+    }
+
+    /// @dev Every one of the 256 byte values: exactly a-z, 0-9 and ` .,!?'-:;()"` are accepted.
+    function testAllowedWishBytesExactly() external view {
+        bytes memory allowed = bytes("abcdefghijklmnopqrstuvwxyz0123456789 .,!?'-:;()\"");
+        for (uint256 b; b < 256; ++b) {
+            bool expected;
+            for (uint256 k; k < allowed.length; ++k) {
+                if (uint8(allowed[k]) == b) expected = true;
+            }
+            bytes memory w = abi.encodePacked("a", bytes1(uint8(b)));
+            (bool ok,) = address(this).staticcall(abi.encodeCall(this.validate, (string(w))));
+            require(ok == expected, "byte acceptance");
+            if (ok) {
+                (, bytes memory body) = WishOrders.open(_single(string(w)));
+                bytes memory tail = b == 0x22 ? bytes('a\\"') : w;
+                require(_has(body, abi.encodePacked(tail, "\\n[/WISHES]")), "byte encoded");
+            }
+        }
+    }
+
+    function _has(bytes memory hay, bytes memory needle) private pure returns (bool) {
+        for (uint256 i; i + needle.length <= hay.length; ++i) {
+            bool ok = true;
+            for (uint256 j; j < needle.length && ok; ++j) {
+                ok = hay[i + j] == needle[j];
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+
     function validate(string memory wish) external pure {
         WishOrders.validateWish(wish);
     }
@@ -127,7 +167,7 @@ contract WishOrdersTest {
         bytes memory wish = new bytes(length);
         wish[0] = "a";
         for (uint256 i = 1; i < length; ++i) {
-            wish[i] = "\\";
+            wish[i] = '"';
         }
         return string(wish);
     }
