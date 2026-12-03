@@ -155,7 +155,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     /// @notice Round accepting caller-funded recovery candidates; zero when none (funds-2). Candidates
     /// never hold `activeAttempt`: any sponsor may add one at any time while this is set.
     uint256 public recoveringRound;
-    /// @notice Newest candidate of `recoveringRound`; a free skip of that round waits for its sentAt + RECOVERY_DELAY.
+    /// @notice Newest candidate ever sent (never cleared; zero: none). While `recoveringRound` is set, a free
+    /// skip of that round waits for this candidate's sentAt + RECOVERY_DELAY.
     uint256 public newestCandidate;
     /// @notice Attempt that names the project head: the newest canonical attempt or winning candidate.
     uint256 public headAttempt;
@@ -511,7 +512,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         if (block.timestamp < readyAt) revert NotRecoverableYet(active, readyAt);
     }
 
-    /// @dev Derived from headAttempt only (canonical builds are serialized); unknown while candidates run.
+    /// @dev Derived from headAttempt (canonical builds are serialized); unknown while candidates run, and
+    /// after a refused continuation if any candidate was ever sent.
     function _head() private view returns (HeadMode mode, string memory parent, bool proven) {
         if (recoveringRound != 0) return (HeadMode.Unknown, "", false);
         uint256 last = headAttempt;
@@ -524,7 +526,9 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         if (a.status == AttemptStatus.Refused && a.parentProven) {
             // Admission refused: no job was created, so the head is what this attempt named.
             if (!a.continuation) return (HeadMode.Open, "", true);
-            return (HeadMode.Continue, a.parentJobId, true);
+            // recovery-r3: once any candidate was sent, a job newer than this parent may exist, and the
+            // refusal may be for that reason. Do not spend the pool on the same parent again.
+            if (newestCandidate == 0) return (HeadMode.Continue, a.parentJobId, true);
         }
         return (HeadMode.Unknown, "", false);
     }

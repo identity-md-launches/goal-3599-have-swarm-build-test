@@ -1,8 +1,11 @@
 # Recovery control (target recovery-control)
 
-Base revision: `adba108` (callback-settlement landed). Changed paths: `src/Changeme.sol`,
-`test/Changeme.t.sol`, `test/lifecycle/Recovery.t.sol`, `test/security/CallbackSettlement.t.sol`,
-`test/security/ProofBoundary.t.sol`, `test/security/RecoveryControl.t.sol` (new), this file.
+Base revision of the target: `adba108` (callback-settlement landed). A first pass landed as
+`0b38aa4`; the follow-up built on `0b38aa4` adds the recovery-r3 fix. Changed paths over both:
+`src/Changeme.sol`, `test/Changeme.t.sol`, `test/lifecycle/Recovery.t.sol`,
+`test/security/CallbackSettlement.t.sol`, `test/security/ProofBoundary.t.sol`,
+`test/security/RecoveryControl.t.sol`, this file. The follow-up changes only `src/Changeme.sol`,
+`test/security/RecoveryControl.t.sol` and this file.
 
 ## Model
 
@@ -27,6 +30,7 @@ Invariant: `activeAttempt != 0` implies `recoveringRound == 0` (while a round re
 | canonical active (Pending/Refused/Failed) | `skip()` | `now >= sentAt + 1 day` | round Skipped, Pending -> Abandoned, then pooled dispatch if head known |
 | canonical active (any non-success) | `retry("",…)` | head known (proven refusal), `now >= sentAt + 1 day` | new canonical sponsored attempt, same round |
 | canonical active (any non-success) | `retry(parent,…)` | head Unknown, `now >= sentAt + 1 day` | active closed (Pending -> Abandoned), `recoveringRound = round`, candidate sent |
+| pending canonical continuation | `onFailure` status 1 | `newestCandidate != 0` | Refused; head `Unknown` (recovery-r3), recovered as above with a caller-named parent |
 | idle, head Unknown (failed or overdue unproven success) | `retry(parent,…)` | open round non-empty | open round sealed, `recoveringRound = it`, candidate sent |
 | idle, head known, open round full and pool < quote | `retry("",…)` | — | canonical sponsored attempt for the open round |
 | `recoveringRound != 0` | `retry(parent,…)` | none (no lock, no wait) | another candidate for the same round |
@@ -47,15 +51,24 @@ Invariant: `activeAttempt != 0` implies `recoveringRound == 0` (while a round re
 - Free skip of a recovering round: `newestCandidate.sentAt + RECOVERY_DELAY`, so every build gets its
   full day before it is abandoned.
 
+## Head after a refusal
+
+- Refused `job.open`: head stays `Open`.
+- Refused continuation, no candidate ever sent (`newestCandidate == 0`): head stays `Continue` with
+  the same parent, as before.
+- Refused continuation after any candidate was sent: head is `Unknown`. The pool waits and a sponsor
+  names the parent. This also applies when the refusal had another cause; the contract cannot tell.
+
 ## Trust boundary
 
-- On-chain proof of a parent comes only from `proveJob` (hash-committed result document) or from a
-  proven refusal (admission refused: no job created). API values (newest job id) are never proof.
+- On-chain proof of a job id comes only from `proveJob` (hash-committed result document). A proven
+  refusal shows only that no job was created. Neither shows that a job is still the project's newest. API values (newest job id) are never proof.
 - Contributors' pool is spent only on canonical attempts with a proven parent. Candidates are paid by
   their sponsor alone; a rejected or losing candidate is a sponsor-only loss. Exact approvals and
   receipts are unchanged.
 - The first candidate success that Intake delivers becomes the version; the contract cannot check its
-  parent (see recovery-r1).
+  parent (see recovery-r1). Once that winner's job id is proven, pooled rounds continue from it, so
+  contributors' money can then follow a lineage that began with a caller-supplied parent.
 
 ## Finding dispositions
 
@@ -71,6 +84,13 @@ Invariant: `activeAttempt != 0` implies `recoveringRound == 0` (while a round re
   intact; `parentProven == false` marks it). Concurrent candidates may also leave extra jobs in the
   project, so the proven head after recovery may not be the API's newest job. Needs an Intake/API proof
   of parent lineage or a requester decision.
+- **recovery-r3 (medium, fixed).** Found in review of `0b38aa4`. Candidates can create jobs newer
+  than the head the contract holds (a losing candidate, or an old success proven while its round
+  recovers). A refused continuation kept that same parent as a known head, so every later `skip()`
+  or `retry("")` named it again, with no way to supply another: the site could stay stuck while the
+  pool paid one refused send per round. Now such a refusal makes the head `Unknown`. The first send
+  against a stale parent can still happen once, and is paid from the pool if pooled; whether Intake
+  returns that payment is not modelled by the doubles.
 - **recovery-r2 (low, open).** An attacker paying a full job price per candidate can postpone the free
   `skip()` of a recovering round by one day per candidate. Funded recovery remains open at all times.
 - All other high/medium findings owned by other targets (queue capacity, funding exit, review) stay open
@@ -83,14 +103,27 @@ Invariant: `activeAttempt != 0` implies `recoveringRound == 0` (while a round re
 - `retry` with an unknown head returns a candidate id; `activeAttempt` stays 0. Show candidates as
   attempts of `recoveringRound` with `parentProven == false`.
 - `skip()` also applies to a recovering round; `RoundSkipped.attemptId` is then the newest candidate.
+- `newestCandidate()` is never cleared; read it as current only while `recoveringRound() != 0`.
+- After any candidate was sent, a refused continuation reports `head() == Unknown`: `retry` then
+  needs a parent (`ParentRequired` if empty once a version exists) and `dispatch` returns false.
 - `HeadNeedsProof(attemptId)` now carries `headAttempt` (was `attemptCount`).
 - Losing/late candidates end `Abandoned` when their report arrives (`StaleCallback`).
 - Recovery after a refusal or failure now waits `sentAt + 1 day` (was immediate).
 
 ## Regression evidence
 
-`forge test`: 148 passed, 0 failed. `test/security/RecoveryControl.t.sol` covers wrong-parent front-run,
-repeated malicious candidates, candidate callbacks in both orders, wrong candidate winning first
-(recovery-r1), failure/refusal one second before and exactly at one day, skip with no payment for
-active and recovering rounds, silent anchors with stale late reports, and unprovable successes at
-`settledAt + 1 day`. Runtime size: 22,866 bytes (limit 23,300, `test/Size.t.sol` unchanged).
+All runs use the offline doubles; no real transaction or paid build.
+
+- `forge test`: 150 passed, 0 failed (11 suites).
+- `forge build --sizes`: Changeme runtime 22,875 bytes (limit 23,300; `test/Size.t.sol` and
+  configuration unchanged).
+
+`test/security/RecoveryControl.t.sol` covers wrong-parent front-run, repeated malicious candidates,
+candidate callbacks in both orders, a wrong candidate winning first (recovery-r1), failure/refusal
+one second before and exactly at one day, skip with no payment for active and recovering rounds,
+silent anchors with stale late reports, unprovable successes at `settledAt + 1 day`, and
+recovery-r3 (`testRefusalAfterCandidatesMakesHeadUnknown`,
+`testLateProofDuringRecoveryCannotLoopOnRefusedParent`; both failed on `0b38aa4` with `head mode`).
+
+The root `README.md` still describes the earlier recovery rules (immediate retry after a failure,
+refusal always keeps the head). It is outside this target's paths and needs updating by its owner.

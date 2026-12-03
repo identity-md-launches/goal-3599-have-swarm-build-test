@@ -206,4 +206,51 @@ contract RecoveryControlTest is LifecycleFixture {
         site.proveJob(id, document(JOB2));
         version(2, 2, id, site.attempt(id).requestId, JOB2);
     }
+
+    // recovery-r3: candidates can create jobs newer than the proven head. A refused continuation must
+    // then not keep naming the same parent, or every pooled send repeats the refusal.
+    function testRefusalAfterCandidatesMakesHeadUnknown() public {
+        vm.warp(failedRoundTwo(2));
+        uint256 good = candidate(SPONSOR, JOB2);
+        success(site.attempt(good).requestId, document(JOB3));
+        contribute(ALICE, "add sun", PRICE, false);
+        site.proveJob(good, document(JOB3)); // pooled round 3 continues JOB3
+        order(CONTINUE, PRICE);
+        uint256 next = site.activeAttempt();
+        contribute(ALICE, "add moon", PRICE, false);
+        failure(site.attempt(next).requestId, 1); // JOB3 is no longer the project's newest job
+        expectHead(Changeme.HeadMode.Unknown, "");
+        vm.warp(uint256(site.attempt(next).sentAt) + 1 days);
+        uint256 spent = site.totalSpent();
+        site.skip();
+        require(site.activeAttempt() == 0 && site.totalSpent() == spent, "pool re-sent a refused parent");
+        require(site.openPool() == PRICE, "waiting pool changed");
+        uint256 again = candidate(SPONSOR, JOB1);
+        success(site.attempt(again).requestId, document(JOB2));
+        site.proveJob(again, document(JOB2));
+        expectHead(Changeme.HeadMode.Continue, JOB2);
+    }
+
+    // recovery-r3: an old success proven while its round recovers is not reused after a refusal.
+    function testLateProofDuringRecoveryCannotLoopOnRefusedParent() public {
+        contribute(ALICE, "add a sky", PRICE, true);
+        success(site.attempt(1).requestId, document(JOB1));
+        contribute(BOB, "add rain", PRICE, false);
+        vm.warp(uint256(site.attempt(1).settledAt) + 1 days);
+        candidate(SPONSOR, JOB2);
+        contribute(BOB, "add sun", PRICE, false);
+        contribute(ALICE, "add moon", PRICE, false);
+        site.proveJob(1, document(JOB1)); // head stays Unknown while the round recovers
+        expectHead(Changeme.HeadMode.Unknown, "");
+        vm.warp(block.timestamp + 1 days);
+        site.skip(); // one pooled send from the proven JOB1
+        uint256 next = site.activeAttempt();
+        require(site.attempt(next).parentProven, "pool did not resume");
+        order(CONTINUE, PRICE);
+        failure(site.attempt(next).requestId, 1);
+        expectHead(Changeme.HeadMode.Unknown, "");
+        vm.warp(block.timestamp + 1 days);
+        uint256 retried = candidate(SPONSOR, JOB2); // parent is required and sponsor-funded
+        require(site.recoveringRound() == site.attempt(next).round && retried == next + 1, "candidate recovery");
+    }
 }
