@@ -13,6 +13,11 @@ contract IMDDouble is IIMD {
     uint256 public approvalCalls;
     bool public failApprove;
     bool public failTransferFrom;
+    uint8 public transferMode; // 1 false, 2 revert, 3 no-op, 4 short debit, 5 short receipt
+    address public transferHook;
+    bytes public transferHookData;
+    bytes public hookResult;
+    bool public hookSucceeded;
 
     error ERC20InvalidSender(address sender);
     error ERC20InvalidReceiver(address receiver);
@@ -33,6 +38,15 @@ contract IMDDouble is IIMD {
         failTransferFrom = transferFrom_;
     }
 
+    function setTransferMode(uint8 mode) external {
+        transferMode = mode;
+    }
+
+    function setTransferHook(address target, bytes calldata data) external {
+        transferHook = target;
+        transferHookData = data;
+    }
+
     function approve(address spender, uint256 amount) external returns (bool) {
         if (failApprove) return false;
         if (spender == address(0)) revert ERC20InvalidSpender(spender);
@@ -43,7 +57,21 @@ contract IMDDouble is IIMD {
     }
 
     function transfer(address to, uint256 amount) external returns (bool) {
+        if (transferMode == 1) return false;
+        if (transferMode == 2) revert("fixture transfer failure");
+        if (transferMode == 3) return true;
+        if (transferHook != address(0)) {
+            (hookSucceeded, hookResult) = transferHook.call(transferHookData);
+        }
+        if (transferMode == 4) {
+            _transfer(msg.sender, to, amount - 1);
+            return true;
+        }
         _transfer(msg.sender, to, amount);
+        if (transferMode == 5) {
+            --balanceOf[to];
+            --totalSupply;
+        }
         return true;
     }
 

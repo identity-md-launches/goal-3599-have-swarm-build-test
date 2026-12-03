@@ -8,6 +8,7 @@ contract LifecycleRecoveryTest is LifecycleFixture {
     function testSilentRetryAtOneDayKeepsOldReportFromSettlingNewAttempt() public {
         bytes32 published = publishFirst();
         contribute(BOB, "make it rain", PRICE, true);
+        vm.warp(block.timestamp + 1); // queued credit is still fresh at the older attempt's deadline
         contribute(ALICE, "bring back sun", PRICE, false);
         Changeme.Attempt memory silent = site.attempt(2);
         uint256 readyAt = uint256(silent.sentAt) + 1 days;
@@ -120,6 +121,7 @@ contract LifecycleRecoveryTest is LifecycleFixture {
     function testAdmissionRefusalPreservesProvenHeadForPooledNextRound() public {
         bytes32 published = publishFirst();
         contribute(BOB, "add rain", PRICE, true);
+        vm.warp(block.timestamp + 1); // leave the next contribution fresh at the skip boundary
         contribute(ALICE, "add sun", PRICE, false);
         failure(site.attempt(2).requestId, 1);
         require(site.attempt(2).status == Changeme.AttemptStatus.Refused, "refusal status");
@@ -266,18 +268,18 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         for (uint256 i; i < count; ++i) {
             archivedWish(2, i, i + 2, "add sun");
         }
-        contribute(ALICE, "add wind", PRICE - MIN, false);
+        contribute(ALICE, "add wind", PRICE, false);
         bytes32 second = site.attempt(2).requestId;
         success(second, document(JOB2));
         site.proveJob(2, document(JOB2));
         require(site.activeAttempt() == 3 && site.attempt(3).round == 3, "next round did not dispatch");
-        require(site.openPool() == count * MIN, "sponsored round principal changed");
+        require(site.openPool() == (count + 1) * MIN, "mature principal changed");
         same(site.attempt(3).parentJobId, JOB2);
         version(2, 2, 2, second, JOB2);
         order(CONTINUE, PRICE);
     }
 
-    function testOverdueProofBeforeRetryStillResumesPooledDispatch() public {
+    function testOverdueProofProtectsMatureCreditAndResumesWithFreshFunding() public {
         contribute(ALICE, "add rain", PRICE, true);
         bytes32 first = site.attempt(1).requestId;
         success(first, document(JOB1));
@@ -286,8 +288,10 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         expectHead(Changeme.HeadMode.Unknown, "");
         site.proveJob(1, document(JOB1));
         version(1, 1, 1, first, JOB1);
+        require(site.activeAttempt() == 0 && site.unspentContribution(2) == PRICE, "late proof consumed mature credit");
+        contribute(ALICE, "fresh funding", PRICE, true);
         require(site.activeAttempt() == 2 && site.totalSponsored() == 0, "late proof did not dispatch from pool");
-        require(site.openPool() == 0 && site.attempt(2).parentProven, "pooled continuation changed");
+        require(site.openPool() == PRICE && site.attempt(2).parentProven, "pooled continuation changed");
         same(site.attempt(2).parentJobId, JOB1);
         order(CONTINUE, PRICE);
     }

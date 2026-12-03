@@ -323,36 +323,23 @@ contract ChangeReceiptTest {
         bytes memory prefix = "data:application/json;base64,";
         require(_startsWith(bytes(uri), prefix), "prefix");
         bytes memory json = _b64decode(_slice(bytes(uri), prefix.length));
-        require(_contains(json, '"name":"changeme #1"'), "name");
+        require(_contains(json, '"name":"changeme"'), "name");
         require(_contains(json, '"description":"make the cat <bigger> & \\"louder\\""'), "escaped description");
-        require(_contains(json, '"trait_type":"round","display_type":"number","value":4}'), "round");
-        require(_contains(json, '"value":"500000000000000000"'), "paid");
-        require(_contains(json, '"value":"0x00000000000000000000000000000000000a11ce"'), "contributor");
-
-        bytes memory svg = _decodeSvg(json);
-        require(_startsWith(svg, '<svg xmlns="http://www.w3.org/2000/svg"'), "svg");
-        require(_contains(svg, "#BFE3FF"), "light blue");
-        require(_contains(svg, ">make the cat &lt;bigger&gt; &amp; </tspan>"), "escaped svg line 1");
-        require(_contains(svg, ">&quot;louder&quot;</tspan>"), "escaped svg line 2");
-        require(_contains(svg, "round 4"), "round label");
-        require(!_contains(svg, "<bigger>"), "no raw markup");
+        require(_contains(json, '"background_color":"BFE3FF"'), "light blue");
+        require(!_contains(json, '"image"') && !_contains(json, '"animation_url"'), "unexpected active media");
+        ChangeReceipt.Receipt memory r = nft.receiptOf(1);
+        require(r.round == 4 && r.paid == 0.5 ether && r.contributor == ALICE, "metadata attribution available");
     }
 
-    function test_ImageWrapsWholeMaximumLengthWish() public {
+    function test_MetadataPreservesWholeMaximumLengthWish() public {
         bytes memory w = new bytes(140);
         for (uint256 i; i < 140; ++i) {
             w[i] = bytes1(uint8(97 + (i % 26)));
         }
         nft.mint(ALICE, string(w), 1, 1);
-        bytes memory svg = _decodeSvg(_b64decode(_slice(bytes(nft.tokenURI(1)), 29)));
-        uint256 count;
-        for (uint256 i; i + 6 <= svg.length; ++i) {
-            if (_eqAt(svg, i, "<tspan")) ++count;
-        }
-        require(count == 6, "six lines");
-        require(!_contains(svg, "..."), "max wish shown in full");
-        require(_contains(svg, ">abcdefghijklmnopqrstuvwx</tspan>"), "first line");
-        require(_contains(svg, ">qrstuvwxyzabcdefghij</tspan>"), "last line is the tail");
+        bytes memory json = _b64decode(_slice(bytes(nft.tokenURI(1)), 29));
+        require(_contains(json, abi.encodePacked('"description":"', w, '"')), "full wish missing");
+        require(!_contains(json, "..."), "wish truncated");
     }
 
     function test_EscapingOfControlAndNonAscii() public pure {

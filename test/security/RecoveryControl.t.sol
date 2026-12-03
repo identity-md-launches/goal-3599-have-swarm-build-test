@@ -134,6 +134,7 @@ contract RecoveryControlTest is LifecycleFixture {
 
     function testRefusalWaitsOneDayThenSkipsWithoutPayment() public {
         uint256 readyAt = failedRoundTwo(1);
+        vm.warp(block.timestamp + 1); // fresh queued credit at the older attempt's deadline
         contribute(ALICE, "add sun", PRICE, false);
         vm.warp(readyAt - 1);
         vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, readyAt));
@@ -243,6 +244,8 @@ contract RecoveryControlTest is LifecycleFixture {
         site.proveJob(1, document(JOB1)); // head stays Unknown while the round recovers
         expectHead(Changeme.HeadMode.Unknown, "");
         vm.warp(block.timestamp + 1 days);
+        require(site.availableFunding(3) == 0, "queued credit did not mature");
+        contribute(ALICE, "fresh pool", PRICE, false);
         site.skip(); // one pooled send from the proven JOB1
         uint256 next = site.activeAttempt();
         require(site.attempt(next).parentProven, "pool did not resume");

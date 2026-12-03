@@ -28,8 +28,16 @@ function _mintReceipt(address contributor, string memory wish, uint256 round, ui
 (0x01ffc9a7, 0x80ac58cd, 0x5b5e139f), `tokenURI`, `totalSupply`, `MAX_WISH_BYTES` (140),
 `receiptOf(id) -> (contributor, round, mintedAt, paid, wish)`, `wishOf`, `contributorOf`, `roundOf`.
 
-Attribution never changes on transfer. `tokenURI` is a base64 JSON data URI with an on-chain SVG
-card (#BFE3FF background, the wish wrapped at 24 chars x 6 lines, round, token id); wish bytes are
-escaped for XML and JSON, and non-printable bytes render as `?`.
+Attribution never changes on transfer. `tokenURI` is compact base64 JSON with name `changeme`,
+the entire wish as its escaped `description`, and `background_color: BFE3FF`. It includes no SVG
+or active media; round, token ID, original payer, timestamp and payment remain accessible through
+the receipt reads. Non-printable bytes render as `?`; changeme's admission validator rejects them.
+Descriptions must be rendered as plain text, never interpreted as HTML. The pure SVG utility
+functions remain in ReceiptArt for library consumers but are unreachable from Changeme's tokenURI.
+
+The controller's credit belongs only to the original contributor. NFT transfers and operator
+approvals never transfer it. A refund preserves the NFT and original wish; a refund before Built
+sets the controller's separate cancellation flag for later jobs. See the root README for the
+one-day deadline, spending allocation, cancellation and refund ABI.
 
 No owner, supply cap, royalties, pause, fees, burn or upgrade path.

@@ -32,7 +32,7 @@ abstract contract ChangeReceipt is ERC721 {
     );
 
     uint256 private _minted;
-    mapping(uint256 tokenId => Receipt) private _receipts;
+    mapping(uint256 tokenId => Receipt) internal _receipts;
 
     function name() public pure override returns (string memory) {
         return "changeme";
@@ -68,11 +68,12 @@ abstract contract ChangeReceipt is ERC721 {
         return _receipts[tokenId].round;
     }
 
-    /// @notice On-chain JSON metadata with an SVG card (light blue #BFE3FF) showing the wish.
+    /// @notice On-chain JSON metadata with the full wish and light blue background.
+    /// Attribution and payment details are available through receiptOf.
     function tokenURI(uint256 tokenId) public view virtual override returns (string memory) {
         _requireOwned(tokenId);
         Receipt storage r = _receipts[tokenId];
-        return ReceiptArt.tokenURI(tokenId, r.contributor, r.round, r.paid, r.wish);
+        return ReceiptArt.tokenURI(r.wish);
     }
 
     /// @dev Mints the next receipt to `contributor`. Does not call the receiver hook, so a

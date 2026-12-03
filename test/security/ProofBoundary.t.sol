@@ -298,8 +298,10 @@ contract ProofBoundaryTest is LifecycleFixture {
         _revertsWith(abi.encodeCall(Changeme.retry, (JB, type(uint256).max)), Changeme.HeadNeedsProof.selector);
         vm.warp(settled + DELAY);
         require(_mode() == Changeme.HeadMode.Unknown, "exact delay");
-        // late proof still names the head and dispatches from the pool
+        // The proof deadline does not extend the earlier contribution's refund deadline.
         site.proveJob(1, doc);
+        require(site.attemptCount() == 1 && site.unspentContribution(2) == PRICE, "late proof spent mature credit");
+        contribute(ALICE, "fresh funding", PRICE, true);
         require(site.attemptCount() == 2 && site.attempt(2).parentProven && site.attempt(2).sponsor == address(0), "late dispatch");
         same(site.attempt(2).parentJobId, JA);
         account();

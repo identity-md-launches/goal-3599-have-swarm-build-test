@@ -44,7 +44,7 @@ abstract contract RequestGasFixture is LifecycleFixture {
         site.fundShortfall(2, 1 ether);
         uint256 used = before - gasleft();
         emit log_named_uint("Full continuation via fundShortfall, gas", used);
-        require(used < 12_000_000, "full request gas regression");
+        require(used < 13_000_000, "full request gas regression");
         require(site.nextRound() == 3 && site.openRound() == expectedTail, "dispatch changed tail");
         require(site.attempt(2).paid == 6 ether && intake.nonce() == 2, "not a real double request");
         require(intake.lastBody().length == 0, "observation storage entered gas measurement");
@@ -94,7 +94,8 @@ contract ContributionRequestGasTest is RequestGasFixture {
         (uint256 tokenId, bool sent) = site.contribute(wish, MIN, 50 * MIN);
         uint256 used = before - gasleft();
         emit log_named_uint("Full continuation via contribute, gas", used);
-        require(used < 12_000_000, "contribution and request gas regression");
+        // Per-receipt credit allocation adds bounded storage work; still below the transaction cap.
+        require(used < 13_000_000, "contribution and request gas regression");
         require(sent && tokenId == 51 && site.openRound() == 3 && site.nextRound() == 3, "last wish did not send");
         require(site.attempt(2).paid == 50 * MIN && intake.nonce() == 2, "request missing");
         account();

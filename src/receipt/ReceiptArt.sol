@@ -1,33 +1,21 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-/// @notice Fully on-chain keepsake rendering for changeme receipts: JSON metadata + SVG image,
-/// both base64 data URIs. Wish text is escaped independently for XML and JSON.
+/// @notice On-chain receipt rendering utilities. Changeme uses compact base64 JSON metadata;
+/// the pure SVG helpers remain available to library consumers but are not part of its tokenURI.
 library ReceiptArt {
     bytes internal constant B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     uint256 internal constant LINE_CHARS = 24;
 
-    function tokenURI(uint256 tokenId, address contributor, uint256 round, uint256 paid, string memory wish)
+    function tokenURI(string memory wish)
         internal
         pure
         returns (string memory)
     {
-        string memory id = toString(tokenId);
-        string memory svg = image(tokenId, round, wish);
         bytes memory json = abi.encodePacked(
-            '{"name":"changeme #',
-            id,
-            '","description":"',
+            '{"name":"changeme","description":"',
             escapeJson(wish),
-            '","image":"data:image/svg+xml;base64,',
-            base64(bytes(svg)),
-            '","attributes":[{"trait_type":"round","display_type":"number","value":',
-            toString(round),
-            '},{"trait_type":"paid (IMD wei)","value":"',
-            toString(paid),
-            '"},{"trait_type":"contributor","value":"',
-            toHexString(contributor),
-            '"}]}'
+            '","background_color":"BFE3FF"}'
         );
         return string(abi.encodePacked("data:application/json;base64,", base64(json)));
     }
@@ -64,7 +52,23 @@ library ReceiptArt {
     }
 
     function escapeJson(string memory text) internal pure returns (bytes memory) {
-        return _escape(bytes(text), 0, bytes(text).length, false);
+        bytes memory out = new bytes(bytes(text).length * 2);
+        assembly ("memory-safe") {
+            let dest := add(out, 32)
+            let end := add(add(text, 32), mload(text))
+            for { let cursor := add(text, 32) } lt(cursor, end) { cursor := add(cursor, 1) } {
+                let c := byte(0, mload(cursor))
+                if or(lt(c, 0x20), gt(c, 0x7e)) { c := 0x3f }
+                if or(eq(c, 0x22), eq(c, 0x5c)) {
+                    mstore8(dest, 0x5c)
+                    dest := add(dest, 1)
+                }
+                mstore8(dest, c)
+                dest := add(dest, 1)
+            }
+            mstore(out, sub(dest, add(out, 32)))
+        }
+        return out;
     }
 
     function _escape(bytes memory text, uint256 start, uint256 end, bool xml) private pure returns (bytes memory out) {

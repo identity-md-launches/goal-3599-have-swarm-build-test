@@ -67,6 +67,9 @@ contract QueueCapacityTest is LifecycleFixture {
         uint256 next = site.retry(JOB2, PRICE);
         require(site.attempt(next).round == 3 && site.nextRound() == 4, "retry bypassed head");
         finish(next, JOB3);
+        require(site.activeAttempt() == 0 && site.availableFunding(4) == 0, "mature round spent");
+        vm.prank(SPONSOR);
+        site.fundShortfall(4, PRICE); // a full mature batch can still be sent by its sponsor
         require(site.attempt(next + 1).round == 4 && site.activeAttempt() == next + 1, "proof did not resume FIFO");
         require(site.openRound() == 5 && site.round(5).wishCount == 1, "tail wish lost");
         archivedWish(2, 49, 51, "needs proof");

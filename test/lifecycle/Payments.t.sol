@@ -74,10 +74,13 @@ contract LifecyclePaymentsTest is LifecycleFixture {
 
     function testOffChainOneDoesNotOrder() public {
         vm.chainId(31337);
-        contribute(ALICE, "queue a wish", PRICE, false);
+        vm.prank(ALICE);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.PriceUnavailable.selector, OPEN));
+        site.contribute("queue a wish", PRICE, PRICE);
+        require(site.totalSupply() == 0 && site.openPool() == 0, "wrong-chain payment accepted");
         require(!site.dispatch() && intake.nonce() == 0, "ordered outside chain one");
         vm.chainId(1);
-        require(site.dispatch(), "chain one did not dispatch");
+        contribute(ALICE, "queue a wish", PRICE, true);
         order(OPEN, PRICE);
     }
 

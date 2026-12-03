@@ -95,7 +95,10 @@ abstract contract LifecycleFixture {
     }
 
     function account() internal view {
-        require(site.totalContributed() + site.totalSponsored() == site.openPool() + site.totalSpent(), "IMD ledger");
+        require(
+            site.totalContributed() + site.totalSponsored() == site.openPool() + site.totalSpent() + site.totalRefunded(),
+            "IMD ledger"
+        );
         require(imd.balanceOf(address(site)) == site.openPool(), "pool balance");
         require(imd.balanceOf(PAYEE) == site.totalSpent(), "payee balance");
         require(imd.allowance(address(site), address(intake)) == 0, "dirty allowance");

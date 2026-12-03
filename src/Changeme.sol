@@ -90,6 +90,13 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         string jobId; // proven from the hash-committed result document
     }
 
+    /// @notice Credit belongs to the receipt's original contributor, never its NFT holder.
+    struct Credit {
+        uint256 remaining;
+        uint256 refundableAt; // fixed at contribution time; neither sends nor retries extend it
+        bool cancelled; // a refund before Built excludes this wish from every later request
+    }
+
     // ------------------------------------------------------------------ errors
 
     error Reentrancy();
@@ -112,6 +119,10 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     error ResultHashMismatch(bytes32 expected, bytes32 actual);
     error BadResultDocument();
     error UnknownVersion(uint256 version);
+    error NotContributor(uint256 tokenId);
+    error RefundNotReady(uint256 tokenId, uint256 readyAt);
+    error NoCredit(uint256 tokenId);
+    error RefundFailed();
 
     // ------------------------------------------------------------------ events
 
@@ -143,6 +154,9 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     event StaleCallback(uint256 indexed attemptId, bytes32 indexed requestId, bool success);
     event RoundSkipped(uint256 indexed round, uint256 indexed attemptId, address caller);
     event JobProven(uint256 indexed attemptId, uint256 indexed version, string jobId);
+    event ContributionRefunded(
+        uint256 indexed round, uint256 indexed tokenId, address indexed contributor, uint256 amount, bool cancelled
+    );
 
     // ------------------------------------------------------------------ state
 
@@ -172,20 +186,25 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     uint256 public totalContributed;
     uint256 public totalSponsored;
     uint256 public totalSpent;
+    uint256 public totalRefunded;
 
     mapping(uint256 => Round) private _rounds;
-    mapping(uint256 => uint256) private _receiptEnd; // inclusive principal endpoint in mint order
-    mapping(uint256 => uint256) private _roundSpent; // only the contribution-funded portion
+    mapping(uint256 => Credit) public creditOf;
+    mapping(uint256 => uint256) private _cancelledWishes;
     mapping(uint256 => Attempt) private _attempts;
     mapping(uint256 => uint256) private _versionAttempt;
     /// @notice Intake request id to attempt id (zero: not ours).
     mapping(bytes32 => uint256) public attemptOfRequest;
 
     modifier nonReentrant() {
-        if (_lock != 1) revert Reentrancy();
-        _lock = 2;
+        _enter();
         _;
         _lock = 1;
+    }
+
+    function _enter() private {
+        if (_lock != 1) revert Reentrancy();
+        _lock = 2;
     }
 
     constructor() {
@@ -208,6 +227,11 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     {
         WishOrders.validateWish(wish);
         if (amount < MIN_ENTRY) revert AmountBelowMinimum(amount, MIN_ENTRY);
+        // Admission must not take money for an action that is not currently sold. An unknown
+        // head before the first version can recover through either open or continue: check both.
+        (HeadMode mode,) = _head();
+        _requirePrice(mode == HeadMode.Open ? IntakeBinding.JOB_OPEN : IntakeBinding.JOB_CONTINUE);
+        if (mode == HeadMode.Unknown && versionCount == 0) _requirePrice(IntakeBinding.JOB_OPEN);
         uint256 roundId = openRound;
         Round storage r = _rounds[roundId];
 
@@ -217,7 +241,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         r.contributed += amount;
         r.wishCount += 1;
         tokenId = _mintReceipt(msg.sender, wish, roundId, amount);
-        _receiptEnd[tokenId] = r.contributed;
+        creditOf[tokenId] = Credit(amount, block.timestamp + RECOVERY_DELAY, false);
         emit Contributed(roundId, tokenId, msg.sender, amount, wish);
         if (r.wishCount == MAX_ROUND_WISHES) _advanceTail();
 
@@ -235,6 +259,34 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     /// @param maxShortfall Maximum extra IMD the caller authorizes, in wei.
     function fundShortfall(uint256 roundId, uint256 maxShortfall) external nonReentrant {
         if (roundId != nextRound || !_dispatch(maxShortfall, true)) revert ShortfallUnavailable();
+    }
+
+    /// @notice Return all remaining credit to its original payer after one day. No Intake or
+    /// head reads, approval, sponsor or dispatch. The receipt and original wish remain archived.
+    /// Mature credit is excluded from spending even before this call, so a send cannot race it away.
+    function refund(uint256 tokenId) external nonReentrant returns (uint256 amount) {
+        Receipt storage receipt = _receipts[tokenId];
+        if (receipt.contributor != msg.sender) revert NotContributor(tokenId);
+        Credit storage c = creditOf[tokenId];
+        if (block.timestamp < c.refundableAt) revert RefundNotReady(tokenId, c.refundableAt);
+        amount = c.remaining;
+        if (amount == 0) revert NoCredit(tokenId);
+        c.remaining = 0;
+        if (_rounds[receipt.round].state != RoundState.Built) {
+            c.cancelled = true;
+            ++_cancelledWishes[receipt.round];
+        }
+        openPool -= amount;
+        totalRefunded += amount;
+        emit ContributionRefunded(receipt.round, tokenId, msg.sender, amount, c.cancelled);
+
+        IIMD token = IIMD(IntakeBinding.IMD);
+        uint256 before = _balance(address(this));
+        uint256 received = _balance(msg.sender);
+        if (!token.transfer(msg.sender, amount)) revert RefundFailed();
+        if (_balance(address(this)) != before - amount || _balance(msg.sender) != received + amount) {
+            revert RefundFailed();
+        }
     }
 
     // ================================================================== recovery
@@ -268,8 +320,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
         bool continuation = mode == HeadMode.Continue;
         bytes32 action = continuation ? IntakeBinding.JOB_CONTINUE : IntakeBinding.JOB_OPEN;
-        (bool ok, uint256 price) = _livePrice(action);
-        if (!ok) revert PriceUnavailable(action);
+        uint256 price = _requirePrice(action);
         if (price > maxPrice) revert PriceAboveMax(price, maxPrice);
 
         // funds-2: a round under recovery takes another candidate at once, without any lock.
@@ -282,7 +333,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
                 _closeActive(active);
             } else {
                 roundId = nextRound;
-                if (_rounds[roundId].wishCount == 0) revert EmptyRound(roundId);
+                if (_rounds[roundId].wishCount == _cancelledWishes[roundId]) revert EmptyRound(roundId);
                 if (!headUnknown) revert RetryNotNeeded();
                 _dequeue(roundId);
             }
@@ -416,12 +467,19 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     /// @notice Unspent principal of this receipt, attributed to its original contributor.
     /// Contributor-funded sends consume principal in receipt mint order within the round.
     function unspentContribution(uint256 tokenId) external view returns (uint256) {
-        Receipt memory receipt = receiptOf(tokenId);
-        uint256 end = _receiptEnd[tokenId];
-        uint256 spent = _roundSpent[receipt.round];
-        if (spent >= end) return 0;
-        uint256 remainder = end - spent;
-        return remainder < receipt.paid ? remainder : receipt.paid;
+        _requireOwned(tokenId);
+        return creditOf[tokenId].remaining;
+    }
+
+    /// @notice Principal still available for the round's first send. At the refund deadline,
+    /// credit is reserved for its payer automatically. Work is bounded by 50 receipts.
+    function availableFunding(uint256 roundId) public view returns (uint256 amount) {
+        Round storage r = _rounds[roundId];
+        if (r.state != RoundState.Open) return 0;
+        for (uint256 i; i < r.wishCount; ++i) {
+            Credit storage c = creditOf[r.firstToken + i];
+            if (block.timestamp < c.refundableAt) amount += c.remaining;
+        }
     }
 
     function attempt(uint256 attemptId) external view returns (Attempt memory) {
@@ -431,12 +489,23 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     /// @notice Receipt (NFT) ids and wishes of a round, in order.
     function roundWishes(uint256 roundId) public view returns (uint256[] memory tokenIds, string[] memory wishes) {
+        return _wishes(roundId, true);
+    }
+
+    function _wishes(uint256 roundId, bool archive)
+        private view returns (uint256[] memory tokenIds, string[] memory wishes)
+    {
         Round storage r = _rounds[roundId];
-        tokenIds = new uint256[](r.wishCount);
-        wishes = new string[](r.wishCount);
+        uint256 count = r.wishCount - (archive ? 0 : _cancelledWishes[roundId]);
+        tokenIds = new uint256[](count);
+        wishes = new string[](count);
+        uint256 j;
         for (uint256 i; i < r.wishCount; ++i) {
-            tokenIds[i] = r.firstToken + i;
-            wishes[i] = wishOf(r.firstToken + i);
+            uint256 tokenId = r.firstToken + i;
+            if (archive || !creditOf[tokenId].cancelled) {
+                tokenIds[j] = tokenId;
+                wishes[j++] = wishOf(tokenId);
+            }
         }
     }
 
@@ -461,15 +530,23 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     // ================================================================== internals
 
     function _dispatch(uint256 cap, bool topUp) private returns (bool) {
-        if (activeAttempt != 0) return false;
         uint256 roundId = nextRound;
         Round storage r = _rounds[roundId];
+        // Retire one completely cancelled batch per call, even while Intake/head are unavailable.
+        // Never walk a backlog or make a refund depend on advancing this cursor.
+        if (r.wishCount != 0 && r.wishCount == _cancelledWishes[roundId]) {
+            r.state = RoundState.Skipped;
+            _dequeue(roundId);
+            emit RoundSkipped(roundId, 0, msg.sender);
+            return false;
+        }
+        if (activeAttempt != 0) return false;
         if (r.wishCount == 0 || (topUp && r.wishCount != MAX_ROUND_WISHES)) return false;
         (HeadMode mode, string memory parent) = _head();
         if (mode > HeadMode.Continue) return false;
         bool continuation = mode == HeadMode.Continue;
         (bool ok, uint256 price) = _livePrice(continuation ? IntakeBinding.JOB_CONTINUE : IntakeBinding.JOB_OPEN);
-        uint256 funds = r.contributed;
+        uint256 funds = availableFunding(roundId);
         if (!ok || topUp != (price > funds)) return false;
 
         address sponsor;
@@ -485,7 +562,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
             funds = price;
         }
         _dequeue(roundId);
-        _roundSpent[roundId] = funds;
+        _spendCredit(roundId, funds);
         openPool -= funds;
         _send(roundId, continuation, parent, true, price, sponsor);
         return true;
@@ -500,6 +577,22 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         _rounds[++openRound].firstToken = uint64(totalSupply() + 1);
     }
 
+    /// @dev FIFO within one round, skipping refunded and mature credit. Surplus never rolls over.
+    function _spendCredit(uint256 roundId, uint256 amount) private {
+        Round storage r = _rounds[roundId];
+        for (uint256 i; amount != 0 && i < r.wishCount; ++i) {
+            Credit storage c = creditOf[r.firstToken + i];
+            if (block.timestamp >= c.refundableAt) continue;
+            uint256 take = c.remaining < amount ? c.remaining : amount;
+            // Both subtractions are bounded by the minimum above.
+            unchecked {
+                c.remaining -= take;
+                amount -= take;
+            }
+        }
+        assert(amount == 0);
+    }
+
     function _send(
         uint256 roundId,
         bool continuation,
@@ -508,7 +601,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         uint256 price,
         address sponsor
     ) private returns (uint256 id) {
-        (, string[] memory wishes) = roundWishes(roundId);
+        (, string[] memory wishes) = _wishes(roundId, false);
+        if (wishes.length == 0) revert EmptyRound(roundId);
         bytes32 action;
         bytes memory body;
         if (continuation) {
@@ -582,19 +676,52 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     function _livePrice(bytes32 action) private view returns (bool ok, uint256 price) {
         if (block.chainid != IntakeBinding.CHAIN_ID) return (false, 0);
-        try IIntake(IntakeBinding.INTAKE).priceOf(action, IntakeBinding.IMD) returns (uint256 p) {
-            return (p != 0, p);
-        } catch {
-            return (false, 0);
+        bytes4 selector = IIntake.priceOf.selector;
+        address intake = IntakeBinding.INTAKE;
+        address asset = IntakeBinding.IMD;
+        // Copy only the one-word quote. Missing code, revert and malformed return data all mean
+        // unavailable, without a return-data allocation or an uncaught ABI decoding failure.
+        assembly ("memory-safe") {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 4), action)
+            mstore(add(p, 36), asset)
+            let success := staticcall(gas(), intake, p, 68, p, 32)
+            if and(success, eq(returndatasize(), 32)) {
+                price := mload(p)
+                ok := iszero(iszero(price))
+            }
         }
+    }
+
+    function _requirePrice(bytes32 action) private view returns (uint256 price) {
+        bool ok;
+        (ok, price) = _livePrice(action);
+        if (!ok) revert PriceUnavailable(action);
     }
 
     /// @dev Pulls exactly `amount` from `from`; only ever the calling payer.
     function _pull(address from, uint256 amount) private {
         IIMD token = IIMD(IntakeBinding.IMD);
-        uint256 before = token.balanceOf(address(this));
+        uint256 before = _balance(address(this));
         if (!token.transferFrom(from, address(this), amount)) revert PullFailed();
-        if (token.balanceOf(address(this)) != before + amount) revert PullFailed();
+        if (_balance(address(this)) != before + amount) revert PullFailed();
+    }
+
+    function _balance(address account) private view returns (uint256 value) {
+        address token = IntakeBinding.IMD;
+        bytes4 selector = IIMD.balanceOf.selector;
+        assembly ("memory-safe") {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 4), account)
+            if iszero(staticcall(gas(), token, p, 36, p, 32)) {
+                returndatacopy(p, 0, returndatasize())
+                revert(p, returndatasize())
+            }
+            if lt(returndatasize(), 32) { revert(0, 0) }
+            value := mload(p)
+        }
     }
 
     /// @dev Strict validating JSON scan of the whole document (bounded by MAX_RESULT_DOC_BYTES and

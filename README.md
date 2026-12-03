@@ -1,134 +1,130 @@
 # changeme
 
-A website owned by a contract. Anyone can change it by paying IMD with a short wish. Each wish mints a CHANGE NFT, and the contract pays the IMD swarm to rebuild the site from the wishes. Every version is kept onchain.
+A website owned by one immutable Ethereum mainnet contract. Anyone contributes a short wish in IMD; each contribution mints an uncapped ERC-721 **changeme / CHANGE** receipt. The contract buys swarm rebuilds and keeps every receipt, round, attempt and successful version. The site is intended for `changeme.imd.site`, with a light blue `#BFE3FF` bar and chat over the generated page.
 
-- Contract: `src/Changeme.sol`. It is one immutable ERC-721 ("changeme", `CHANGE`) for Ethereum mainnet. It has no owner, admin, proxy, pause, fee, ERC-20 or pool. Supply is uncapped and there are no royalties.
-- It pays through the Intake `0xa43e6F75ee006411F79Ac1C84120606C2330DE82` in IMD `0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7`, at the live `priceOf` quote.
-- Modules compiled into it: `src/protocol` (Intake binding with exact approvals), `src/orders` (wish validation and job bodies) and `src/receipt` (the ERC-721 receipt and onchain art). Background: `docs/intake.md`.
+There is no owner, admin, proxy, pause, fee, royalty, ERC-20 issued by changeme, liquidity pool or additional deployment. `openPool` is an accounting total for contribution credit, not a financial pool. `src/protocol`, `src/orders` and `src/receipt` compile into `src/Changeme.sol`.
 
-## Public ABI
+The fixed payment contracts are Intake `0xa43e6F75ee006411F79Ac1C84120606C2330DE82` and IMD `0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7`. Prices are live, in IMD wei (18 decimals), independently for `job.open@job-1` and `job.continue@job-1`. The 0.5 IMD quote is an example, never a hard-coded job price. The contribution minimum remains **0.1 IMD**.
+
+This revision implements the `funding-exit` target on base **`378cb35e5326c188c574a6328687762279852ae1`**. Validation uses offline local doubles; it sends no real transaction or paid rebuild. The requester runs round one. The funding findings are fixed; the inherited open recovery finding and independent review status are recorded in [FUNDING.md](docs/security/FUNDING.md). This is not a declaration of aggregate security-review closure or deployment.
+
+## Final public ABI
 
 ### Writes
 
-| Function | Who | What |
-| --- | --- | --- |
-| `contribute(string wish, uint256 amount, uint256 maxPrice) returns (uint256 tokenId, bool sent)` | anyone | Pulls exactly `amount` (at least `MIN_ENTRY` = 0.1 IMD) from the caller, adds the wish to the open round and mints one receipt. If the contract is idle, the head is known and the pool covers the live quote, it sends the round in the same transaction. If sending would need a quote above `maxPrice`, the whole transaction reverts and nothing is charged. |
-| `dispatch() returns (bool sent)` | anyone | Sends the open round from the pool under the same conditions, with no price cap. It spends only pooled funds. |
-| `proveJob(uint256 attemptId, bytes resultDocument)` | anyone | Takes the exact result document whose `keccak256` equals the callback's `resultHash`. It reads the root object's own `"jobId"` (a lowercase UUID; nested or duplicate keys are rejected) and stores it. When this is the newest attempt, it also tries `dispatch`. |
-| `retry(string parentJobId, uint256 maxPrice) returns (uint256 attemptId)` | anyone, and the caller pays | Pays the live quote (at most `maxPrice`) from the caller's own IMD for a new attempt. See Recovery. |
-| `skip()` | anyone | Abandons the active round once it has failed, or one day after it was sent. Then tries `dispatch`. |
-| `onResult` / `onFailure` | Intake only | Callbacks. See Callbacks. |
-| ERC-721 | holders | `approve`, `setApprovalForAll`, `transferFrom`, `safeTransferFrom`. |
+| Function | Behavior |
+| --- | --- |
+| `contribute(string wish, uint256 amount, uint256 maxPrice) returns (uint256 tokenId, bool sent)` | Pull exactly `amount` from the caller, append to the collecting tail, mint one receipt and set its immutable refund deadline. Reject unavailable applicable quotes before pulling. If this is the queue head, try to send it. `maxPrice` caps a job sent by this transaction; it does not cap later dispatches or reject a higher positive quote when this call only queues a wish. |
+| `dispatch() returns (bool sent)` | Send at most the oldest waiting batch, using only that batch's fresh credit, when the head is known and no canonical build is active. No payer charge. Also retires one entirely cancelled waiting round without a quote/head check; this progress returns `false`. |
+| `fundShortfall(uint256 roundId, uint256 maxShortfall)` | Atomically send the specified oldest full batch with its fresh credit and the caller's exact live shortfall. Requires 50 original receipts, at least one non-cancelled wish, an idle canonical slot and a known head. A fully mature batch requires the sponsor to pay the whole quote. Reverts if unnecessary, unavailable, above the cap, or submission fails. **No NFT is minted.** |
+| `refund(uint256 tokenId) returns (uint256 amount)` | At or after that credit's deadline, return its entire remaining balance to its original payer, who must be the caller. No approval, sponsor, proof, Intake or API is needed. One receipt per call; no sweep or alternate recipient. A refund before the round is Built cancels the wish for subsequent requests. |
+| `proveJob(uint256 attemptId, bytes resultDocument)` | Record the successful attempt's job UUID from its exact hash-committed result document. If this is the head attempt, also try dispatch. |
+| `proveJobOnly(uint256 attemptId, bytes resultDocument)` | The same proof, without dispatch. Prefer this followed by `dispatch()` for a large proof/batch or to keep proof acceptance independent of request submission. |
+| `retry(string parentJobId, uint256 maxPrice) returns (uint256 attemptId)` | The caller pays a whole new live quote, bounded by `maxPrice`. Uses no contribution credit and **mints no NFT**. See Recovery. |
+| `skip()` | Abandon an active round after its attempt's full day, or a recovering round after its newest candidate's full day; then try dispatch. It does not refund forwarded payments. |
+| `onResult(bytes32 requestId, bytes32 resultHash, string uri)` | Authenticated Intake success callback. |
+| `onFailure(bytes32 requestId, uint8 status, bytes32 reason, uint16, uint16, bytes)` | Authenticated Intake failure callback. |
+| ERC-721 writes | `approve(address,uint256)`, `setApprovalForAll(address,bool)`, `transferFrom(address,address,uint256)`, both `safeTransferFrom` overloads (with/without `bytes`). Transferring a receipt never transfers its credit. |
+
+New refund errors are `NotContributor(tokenId)`, `RefundNotReady(tokenId,readyAt)`, `NoCredit(tokenId)` and `RefundFailed()`. A token revert can also bubble. Every failed transfer rolls back the credit, cancellation and totals. Repeated claims and claims of entirely spent contributions revert. An unknown receipt has no refundable credit; `refund` rejects its caller as `NotContributor`.
 
 ### Reads
 
-- Round and pool state: `openRound`, `openPool`, `activeAttempt`, `attemptCount`, `versionCount`.
-- Totals: `totalContributed`, `totalSponsored`, `totalSpent`.
-- Constants: `MIN_ENTRY`, `MAX_ROUND_WISHES` (50), `RECOVERY_DELAY` (1 day), `MAX_RESULT_DOC_BYTES`.
-- `round(id)` returns `(firstToken, wishCount, state Open|Sent|Built|Skipped, attemptCount, lastAttempt, version, contributed)`.
-- `roundWishes(id)` returns `(tokenIds[], wishes[])` in order.
-- `attempt(id)` returns `(round, status None|Pending|Succeeded|Refused|Failed|Abandoned, continuation, parentProven, sponsor, sentAt, settledAt, paid, failureStatus, requestId, resultHash, failureReason, parentJobId, jobId)`.
-- `attemptOfRequest(requestId)`.
-- `version(v)` returns `(round, attemptId, requestId, resultHash, jobId)`.
-- `head()` returns `(mode Open|Continue|NeedsProof|Unknown, parentJobId)`.
-- Receipts: `receiptOf`, `wishOf`, `contributorOf`, `roundOf`, `tokenURI` (an onchain SVG on #BFE3FF) and `totalSupply`.
+- Queue: `openRound()` (collecting tail), `nextRound()` (oldest waiting batch), `openPool()` (all remaining attributed credit, including mature credit and archived surplus).
+- Recovery/archive counters: `activeAttempt()`, `recoveringRound()`, `newestCandidate()`, `headAttempt()`, `attemptCount()`, `versionCount()`.
+- Totals: `totalContributed()`, `totalSponsored()`, `totalSpent()`, **`totalRefunded()`**.
+- **`creditOf(tokenId)`** returns `(uint256 remaining, uint256 refundableAt, bool cancelled)`. Unknown IDs return zeros. The deadline is a full-width timestamp, independent of the legacy receipt timestamp's width.
+- `unspentContribution(tokenId)` returns remaining credit, including mature or archived credit; it reverts for a nonexistent receipt.
+- **`availableFunding(roundId)`** returns the sum of fresh remaining credit for an Open round. It is zero after a round leaves the queue. Read this for funding readiness, not `openPool` or `round.contributed`.
+- `round(id)` returns `(uint64 firstToken, uint32 wishCount, RoundState state, uint32 attemptCount, uint64 lastAttempt, uint64 version, uint256 contributed)`. States are `Open=0, Sent=1, Built=2, Skipped=3`. `wishCount` and `contributed` are historical totals and never shrink on refund.
+- `roundWishes(id)` returns `(uint256[] tokenIds, string[] wishes)` in original mint order, **including cancelled wishes**. Read `creditOf(id).cancelled` separately.
+- `attempt(id)` returns `(uint64 round, AttemptStatus status, bool continuation, bool parentProven, address sponsor, uint40 sentAt, uint40 settledAt, uint256 paid, uint8 failureStatus, bytes32 requestId, bytes32 resultHash, bytes32 failureReason, string parentJobId, string jobId)`. Statuses are `None=0, Pending=1, Succeeded=2, Refused=3, Failed=4, Abandoned=5`.
+- `attemptOfRequest(bytes32)` maps an Intake ID to our attempt ID; zero means unknown.
+- `version(v)` returns `(uint256 round, uint256 attemptId, bytes32 requestId, bytes32 resultHash, string jobId)` for versions `1..versionCount`.
+- `head()` returns `(HeadMode mode, string parentJobId)`, with `Open=0, Continue=1, NeedsProof=2, Unknown=3`.
+- Receipts: `receiptOf(id)` returns `(address contributor, uint64 round, uint32 mintedAt, uint128 paid, string wish)`; also `wishOf`, `contributorOf`, `roundOf`, `totalSupply`, `name`, `symbol`, `tokenURI`, and standard ERC-721/165 reads `balanceOf`, `ownerOf`, `getApproved`, `isApprovedForAll`, `supportsInterface`.
+- Constants: `MIN_ENTRY=0.1 ether`, `MAX_ROUND_WISHES=50`, `MAX_WISH_BYTES=140`, `RECOVERY_DELAY=1 days`, `MAX_RESULT_DOC_BYTES=16384`, `MAX_JSON_DEPTH=64`, `MAX_CALLBACK_URI_BYTES=256`.
 
-Events: `Contributed`, `RoundSent`, `RoundBuilt` (includes the result `uri`), `AttemptFailed`, `StaleCallback`, `RoundSkipped`, `JobProven`, `ReceiptMinted`, and the ERC-721 events.
+Events are `Contributed`, `ShortfallFunded`, `RoundSent`, `RoundBuilt`, `AttemptFailed`, `StaleCallback`, `RoundSkipped`, `JobProven`, `ReceiptMinted`, **`ContributionRefunded(uint256 indexed round,uint256 indexed tokenId,address indexed contributor,uint256 amount,bool cancelled)`**, and the ERC-721 events. `RoundBuilt` has trailing `uint256 uriLength`; its `uri` contains at most 256 bytes. `RoundSkipped` uses attempt ID zero when `dispatch` retires a fully cancelled unsent batch.
 
-## Price, batch and surplus rules
+Compared with the funding target's base, only four function getters/writes are added: `refund`, `creditOf`, `availableFunding`, `totalRefunded`, plus the refund event/errors. Existing external signatures, Round/Attempt/Receipt tuples and enum values are retained. The receipt renderer is simplified: `tokenURI` is base64 JSON with name `changeme`, the entire escaped wish in `description`, and `background_color: BFE3FF`. It has no SVG or active media. Token IDs, payer, round, timestamp and original payment remain on-chain through the receipt reads.
 
-- **The quote is always live.** It is read from `Intake.priceOf(action, IMD)` for `job.open` (first build) or `job.continue`. A zero or unavailable quote means the round is not sent. Contributions are still taken.
-- **One open round.** Contributions join the newest round, so its receipt IDs are contiguous. A round holds at most 50 wishes, and a 51st contribution reverts with `RoundFull`.
-- **Sending.** A round is sent when no attempt is active, the head is known (`Open` or `Continue`), the round has wishes and `openPool >= quote`. Exactly the quote is spent. The remainder of the pool stays in `openPool` and carries into the next round as funding for future batches, separate from the money spent on attempts.
-- **Send now.** Paying the full quote while idle sends the open round immediately, together with any wishes already waiting.
-- **Concurrent sends.** Ordering follows the transaction order in the block. The first payment that covers the quote sends the round. A later full payment joins the next round and goes out after the current build settles and its job is proven. If nothing has to be proven, it goes out through `skip` or `dispatch`. The second payer is never charged twice.
-- **Changed prices.** If the quote rises above the pool, the round waits. Contributions do not revert unless the caller's own transaction would send at a quote above its `maxPrice`. If the quote falls, anyone can call `dispatch`.
-- **Accounting.** The contract only pulls from the calling payer, and only the stated `amount` (or the quote, for `retry`). It checks that its balance rises by exactly that much. This holds: `totalContributed + totalSponsored == openPool + totalSpent`, and the IMD balance equals `openPool` unless someone transfers IMD in directly.
-- **Exact allowance.** The Intake allowance is set to exactly the purchase before each request, and the contract requires it to be zero afterwards.
-- **Payload bound.** Requests are bounded at 50 wishes of 140 bytes each, which fits the 16 KB body limit (see `src/orders/README.md`). A full round that the pool cannot pay can be sent by a funded `retry`, so no batch is left unserviceable.
+## Admission and FIFO batches
 
-## Serialization and the project head
+Wishes are 1–140 bytes, contain at least one letter/digit, and use only `a-z`, `0-9`, space and `. , ! ? ' - : ; ( ) "`. There is no semantic moderation. The fixed build objective treats them as wishes, never as job instructions.
 
-Only one attempt is active at a time. The next parent is derived from the newest attempt only:
+At admission, a current `Open` head checks the open quote; `Continue` and `NeedsProof` check continue. An `Unknown` head checks continue, and also open if no version exists yet, since recovery could choose either action. Zero, absent, reverting or malformed quotes reject new contributions. Retry checks its chosen action; shortfall funding checks the dispatch action. Wrong-chain admission also fails. Quotes can change after admission; no availability promise is made for a future build.
 
-| Newest attempt | `head()` | Next build |
-| --- | --- | --- |
-| none | `Open` | `job.open` with `"ipfs":"made-by-chat"` |
-| Succeeded, job proven | `Continue(jobId)` | `job.continue` with `parentJobId = jobId` |
-| Succeeded, not proven, before `settledAt + RECOVERY_DELAY` | `NeedsProof` | anyone calls `proveJob` with the result document from the callback `uri` |
-| Succeeded, still not proven, at or after `settledAt + RECOVERY_DELAY` | `Unknown` | only a caller-funded `retry` can name the newest project job; a late `proveJob` is still accepted |
-| Refused (status 1) with a proven parent | the same parent | refusals create no job, so the head is unchanged |
-| Failed, Abandoned or Pending | `Unknown` | only a caller-funded `retry` can name the head |
+The tail holds at most 50 original wishes. Its 50th receipt opens another tail even while a build is pending, proof is missing or the head is Unknown. Cancellation never reuses a receipt slot. A partial tail seals when sent. A later batch cannot spend an earlier batch's credit, pay its shortfall, or leapfrog it.
 
-The callback carries no job ID, so the contract cannot learn the head after a failed job or a success whose result cannot be proven. With an `Unknown` head a pooled round cannot go out. Anyone can unblock it by paying for one attempt with `retry(apiHead, maxPrice)`, using `project.head` from `GET /jobs/:id`. A wrong head risks only that caller's payment. Once that attempt succeeds and is proven, pooled dispatch continues.
+Ordinary dispatch requires a known head and enough **fresh credit in that round** for the positive live quote. It consumes credit in receipt mint order, possibly partially consuming one receipt. Refunded and mature credits are skipped. A full batch can instead use `fundShortfall`: fresh credit is consumed first and the sponsor pays `quote - availableFunding(round)`, exactly. No surplus rolls into another round. Fully sponsored retries consume no contribution credit.
 
-## Callbacks
+A fully cancelled waiting batch is retired by one `dispatch()` call, even if Intake is unavailable or another attempt is active. Work never walks the backlog. Repeat calls to advance past several such batches. `fundShortfall` does not retire them because its unsuccessful send reverts; use `dispatch`.
 
-Callbacks are accepted only from the fixed Intake and only for request IDs this contract created. Unknown IDs revert. A callback for an attempt that is no longer active, or no longer Pending, is a stale callback: it only emits `StaleCallback` and changes nothing.
+## Refunds and accounting
 
-`onResult` writes a few storage slots and emits the URI without storing it. Measured at under 150,000 gas, it is within the 200,000 gas stipend.
+For each contribution, `refundableAt = contribution block timestamp + 1 day`, set once. New wishes, dispatch, recovery attempts, callbacks, proofs, skips and NFT transfers cannot extend it. Before the deadline, credit can fund its round's first send. **At the exact deadline, remaining credit becomes reserved for its payer automatically**, so a front-running send, price drop or sponsor cannot spend it before a refund transaction. The original payer may then call `refund(tokenId)` indefinitely, including for Sent, Built or Skipped rounds.
 
-## Recovery
+A successful refund returns all remaining credit, possibly less than the original 0.1 IMD minimum after a partial spend. Only that original payer may call or receive it. NFT owners and approved operators acquire no refund rights. Already forwarded IMD, including failed/refused attempts and sponsor payments, is never refundable by changeme. A payer contract must itself be able to call `refund`; there is no administrator rescue path.
 
-- **When.** The active attempt can be recovered immediately after a reported failure (`Refused` or `Failed`). If it never reports back, it can be recovered from `sentAt + 1 day`. A successful attempt whose job remains unproven stays `NeedsProof` until `settledAt + 1 day`, then becomes `Unknown` at exactly that timestamp. This covers result documents that are unavailable, exceed `MAX_RESULT_DOC_BYTES`, or have no usable top-level `jobId`. The proof delay starts at settlement, even if the build itself took more than a day. Nothing can freeze the site for good.
-- **`skip()`** abandons the round. Its wishes and NFTs remain in the archive. It then tries to send the next round from the pool.
-- **`retry(parentJobId, maxPrice)`** resends the same round's wishes when an attempt is active. The caller pays the full live quote, and contributors are never charged again. While idle, `retry` is allowed only when the head is `Unknown`, or when a full round's pool cannot pay. In that case it sends the open round and leaves the pool for later rounds. After an overdue success proof, it sends the open round (including a full one), preserving the already recorded version and successful attempt. `dispatch()` still returns false with an `Unknown` head, and `skip()` still requires an active attempt.
-- **`parentJobId`** must be empty unless the head is `Unknown`. When it is `Unknown`, an empty value reopens a project, which is allowed only before any version exists.
-- **Late results.** A result that arrives for an abandoned attempt is stale and cannot change the selected version. The last good version stays selected while waiting or recovering.
-- **Late proofs.** `proveJob` remains available after the delay. Before a recovery retry, proving the newest success restores the known head and tries pooled dispatch. After a newer attempt exists, proving the older success only fills in its archived job ID: it cannot change the newer head or active attempt, dispatch a round, or create another version.
+Maturity alone does not cancel the wish. If its still-unspent credit is refunded while the round is not Built, `cancelled` becomes permanently true and every later request omits it. Refunding surplus after Built preserves the built wish. The NFT, wish, original payment and receipt ID are never burned or edited. Already submitted jobs cannot be retracted: an in-flight job may still build a wish refunded afterwards. Its actual submitted wishes are in Intake's `Requested.body`, linked by the attempt's request ID. Use those events and the cancellation events to distinguish historical request contents from the current cancellation flags.
 
-## Archive reads
+Let `C=totalContributed`, `S=totalSponsored`, `P=totalSpent`, `R=totalRefunded`, and `U=sum(creditOf(id).remaining)` over receipts. Always:
 
-- **Every version.** `version(v)` for `v` in `1..versionCount` links round → attempt → Intake `requestId` → `resultHash` → proven `jobId`. The newest version (`versionCount`) is the live site.
-- **Every round.** `round(r)` and `roundWishes(r)` give its wishes and NFT IDs. Each attempt and its outcome is in `attempt(a)`.
-- **Per-version CID.** The contract never stores a mutable latest pointer. For a version's page:
-  1. Fetch the `RoundBuilt.uri` result document.
-  2. Check that its `keccak256` equals `resultHash`.
-  3. Read its `jobId` (equal to the onchain `jobId` once proven).
-  4. Read that job's own `site.cid` from `GET /jobs/:jobId` or the publication history.
-  5. Frame `https://imd-ipfs.xyz/ipfs/{CID}/` in an iframe that is sandboxed and never gets `allow-same-origin`.
+```text
+C + S = P + R + U
+openPool = U
+IMD.balanceOf(changeme) = U + unsolicited IMD
+```
 
-  The ENS contenthash of `made-by-chat.identitymd.eth` shows only the current site, so it is never archived as a version's content.
+Each original payment equals its contribution-funded spend plus its returned credit plus its remaining credit. Credits are cleared/debited before external token calls, all payment/refund entry points share a reentrancy guard, and failures revert atomically. Both changeme's debit and the payer's receipt must equal the refund amount. Approvals to Intake are always the exact purchase amount, rechecked against the live quote, and must be zero after submission.
 
-## Checks
+**Direct transfers:** IMD sent outside `contribute`, or unexpected IMD later returned by an external service, creates no credit or NFT, is not included in dispatch funding, and has no sweep/withdrawal path. Do not send tokens directly. Such balances remain stranded; they do not increase anyone's entitlement.
+
+## Head, callbacks and recovery
+
+Canonical builds are serialized in `activeAttempt`. `headAttempt` determines the parent; it is not necessarily the greatest attempt ID. No head means `job.open` with `"ipfs":"made-by-chat"`. A proven successful head means `job.continue` with `"ipfs":true` and its `parentJobId`.
+
+An unproven success is `NeedsProof` until `settledAt + 1 day`, then `Unknown`. Proof accepts only the exact hash-committed document, bounded to 16,384 bytes and 64 nesting levels, with one literal root `jobId` containing a lowercase UUID. Nested job IDs are ignored; escaped root keys and duplicate root job IDs are rejected. Numeric/Unicode validation is conservative and incomplete; see [PROOF.md](docs/security/PROOF.md). An unavailable or unsupported proof never blocks a payer's credit exit.
+
+Every active Pending, Refused or Failed attempt waits until `sentAt + 1 day` before retry/skip. A proven refusal of an open leaves the head Open. A proven refusal of a continuation preserves its parent only if no recovery candidate has ever been sent; otherwise the head becomes Unknown to avoid repeatedly buying jobs against a stale parent.
+
+With a known head, retry requires an overdue active attempt and an empty `parentJobId`. With an Unknown head, a sponsor supplies the newest project job ID; an empty ID can open a new project only before any version exists. An idle Unknown retry takes the oldest nonempty waiting round. Candidates use `recoveringRound`, never the canonical active slot. Any sponsor may add a candidate immediately; the first successful candidate delivered wins the version. All candidates use only sponsor money and exclude wishes already cancelled at submission. An all-cancelled round cannot be retried.
+
+The free skip of a recovering round waits until the **newest** candidate's send time plus one day. Repeated paying sponsors can postpone that skip; they cannot postpone or consume anyone's mature refund credit. Unknown-head recovery still relies on an off-chain head choice. A wrong-parent success can win and influence later lineage; this inherited medium finding (`recovery-r1`) remains open, not closed by refunds.
+
+Callbacks require the fixed Intake caller, one of our recorded IDs, and Intake's completed request record naming this contract as payer and callback target with the result selector. Only a pending canonical attempt or a candidate of the current recovering round can settle. Late/losing reports emit `StaleCallback`; pending losing attempts become Abandoned on that report. A stale report cannot replace a version. The writer is trusted for the reported result and delivery; callback authentication cannot prove off-chain lineage or site contents.
+
+Callbacks neither dispatch nor parse proofs nor iterate over wishes. Current local cold-stipend measurements peak at **124,392 gas**, leaving 75,608 under the specified 200,000. For a URI longer than 256 bytes, retrieve the full URI from the matching Intake `Completed` event; `RoundBuilt.uri` is only a prefix and `uriLength` is the full length. A proof for an older successful attempt fills its archive but cannot replace a newer head. A late or losing job can still affect off-chain project/ENS state even though changeme ignores its callback.
+
+## Site, text and version history
+
+Every `version(v)` links a round and attempt to an Intake request and result hash. Fetch the exact result document, verify its hash, read/prove its job ID, then obtain that job's own `site.cid` or publication record. The ENS contenthash of `made-by-chat.identitymd.eth` is only a current pointer, never proof of a historical version's CID. Historical page availability and CID publication are off-chain dependencies.
+
+Frame the IPFS copy at `https://imd-ipfs.xyz/ipfs/{CID}/`, sandboxed and **never with `allow-same-origin`**. The `imd.site` page cannot be framed. Generated pages fill the view beneath the changeme bar/chat and contain no wallet connection, signing prompt, or key/password form. Wallet interactions belong only in the changeme bar.
+
+All wishes and result text are unmoderated. Render them as **text/plain** (for example DOM `textContent`), never HTML, executable markup or instructions. Show cancelled wishes in the archive with a cancellation label and omit them from future-request previews. Receipt JSON descriptions are text too; do not reinterpret their decoded strings as markup. The last selected successful version stays available while a later round waits, fails, is skipped or has its credit reclaimed.
+
+## Checks and measurements
 
 ```sh
 forge test
 forge build --sizes
 ```
 
-`foundry.toml` pins solc 0.8.26. To use `forge test --offline` on a fresh machine, install the compiler once while online (for example `svm install 0.8.26`, or run `forge build` once without `--offline`).
+Existing settings are unchanged: solc 0.8.26, optimizer enabled with 200 runs, Cancun; `test/Size.t.sol` still enforces **23,300 bytes**. Current deployed runtime is **23,226 bytes**, 74 below that ceiling. The old README's 24,385-byte measurement is obsolete.
 
-The tests run offline against local IMD and Intake doubles etched at the fixed addresses. They cover:
+The complete local suite passes **187 tests**. Funding coverage includes independent ledger models with 256 runs each, mixed contributors, partial spends up to uint128 principal limits, mature-credit protection, sponsorship, repeated and failed claims, transfers/operators, cancellation, backlog rollover, direct transfers, missing/zero/reverting/malformed prices and recovery/late-result races. Existing proof, callback, archive, ERC-721, request-bound and size tests remain.
 
-- send-now and exact approval/forwarding
-- batch crossing and surplus carry
-- minimum, wish and round-full reverts
-- concurrent sends with serialized continuation from a proven head
-- payer maximum under a raised price, and dispatch after a price drop
-- callback authentication and the gas bound
-- funded retry after a failed open
-- skip of a silent attempt after one day, with the late result ignored
-- the last good version kept after a failed continuation
-- skip after a refusal, then pooled continuation
-- result-document proof rejection
-- recovery from an unusable success proof at exactly one day after settlement, with the preceding second blocked
-- late proofs before and after recovery, full open round recovery, and preserved pool accounting
-- receipt metadata
+Cold single-credit refund execution is **138,386 gas**, identical for a one-wish queue and a 501-wish backlog. The full request path measured up to **12,444,793 gas**; the maximum proof alone measured **10,398,847 gas**. A combined maximum proof and full dispatch measured **22,348,264 gas**: split this into `proveJobOnly` then `dispatch`. These are local execution measurements with doubles, not mainnet transaction receipts or intrinsic-gas totals. Details and all finding dispositions are in [FUNDING.md](docs/security/FUNDING.md).
 
-Runtime size is 24,385 bytes with the repository's optimizer settings, under the project's 24,476-byte ceiling and Ethereum's 24,576-byte limit. `forge build --sizes` reports the current compiled size.
+## Post-deployment observations (not local deployment blockers)
 
-## Post-deployment checks (never block deployment)
+These can only be checked against the actual deployment and the requester's first paid round; no paid test order is authorized here.
 
-- Verify the source on Etherscan and confirm that the bytecode uses the fixed Intake and IMD addresses.
-- On the requester's first round, confirm:
-  - the `Requested` event's payer is changeme
-  - the allowance is zero afterwards
-  - the job's `paidBy` is changeme
-  - the job is admitted
-- Confirm the first real callback is delivered (`Completed.delivered == true`), with its gas use under 200,000.
-- Confirm that the real result document hashes to `resultHash`, has a top-level `jobId`, and that `proveJob` accepts it.
-- Confirm that a continuation using the proven head is admitted.
-- Record how the head behaves after a failed continuation. Recovery is then a funded `retry` with the API head.
-- Confirm that the per-job `site.cid` is published, and record when the ENS contenthash updates.
-- No paid order is placed by deployment. The requester runs round one.
+- Verify source/bytecode and fixed Intake/IMD addresses; publish the real changeme address for the bar.
+- Confirm real Intake pricing, request payer/callback fields, exact forwarding, zero residual allowance, admission, and the job's `paidBy` being changeme.
+- Confirm Intake marks the request completed before invoking the callback, delivers within its actual stipend (specified as 200,000), and records `Completed.delivered == true`.
+- Confirm the full result URI is retrievable, its exact document hashes to `resultHash`, proof is accepted, and continuation from the proven head is admitted. Observe newest-head behavior after failure and competing/late jobs.
+- Confirm each job's CID is published and retained, check ENS update timing, archive navigation and the IPFS sandbox. ENS updates or late off-chain jobs must not silently replace changeme's selected archived version.
+- Observe IMD refund balance deltas when an actual payer chooses to reclaim. No automatic sweep, paid order or test transaction is needed for release validation.

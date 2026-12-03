@@ -353,9 +353,10 @@ contract ChangemeTest {
         _succeed(1, JOB1);
         c.proveJob(1, _doc(JOB1));
         _contribute(BOB, "v two", PRICE, PRICE);
+        vm.warp(block.timestamp + 1);
         _contribute(CAROL, "v three", PRICE, PRICE); // waits in round 3
         _fail(2, 1); // refused: no job created, head unchanged
-        vm.warp(block.timestamp + 1 days); // liveness-4: refusal also waits sentAt + one day
+        vm.warp(uint256(c.attempt(2).sentAt) + 1 days); // queued credit remains fresh here
         c.skip(); // then pool sends round 3
         _ok(c.round(2).state == Changeme.RoundState.Skipped, "round 2 skipped");
         Changeme.Attempt memory a = c.attempt(3);
