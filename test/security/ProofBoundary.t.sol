@@ -326,7 +326,7 @@ contract ProofBoundaryTest is LifecycleFixture {
         uint256 pool = site.openPool();
         site.proveJob(1, doc); // older attempt: recorded, no dispatch, head unchanged
         same(site.attempt(1).jobId, JA);
-        require(site.attemptCount() == 2 && site.activeAttempt() == 2 && site.openPool() == pool, "no effect on newer");
+        require(site.attemptCount() == 2 && site.recoveringRound() == 2 && site.openPool() == pool, "no effect on newer");
         // newer attempt succeeds: its own proof becomes the head
         bytes memory doc2 = abi.encodePacked('{"jobId":"', JB, '"}');
         success(site.attempt(2).requestId, doc2);

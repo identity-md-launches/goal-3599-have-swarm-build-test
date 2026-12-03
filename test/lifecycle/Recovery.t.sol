@@ -28,7 +28,8 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         require(site.openPool() == PRICE && site.totalSupply() == 3, "retry spent queued funds or minted");
 
         success(silent.requestId, document(JOB2));
-        require(site.activeAttempt() == 3 && site.versionCount() == 1, "delayed result settled retry");
+        require(site.activeAttempt() == 0 && site.recoveringRound() == 2, "candidate took the lock");
+        require(site.versionCount() == 1, "delayed result settled retry");
         version(1, 1, 1, published, JOB1);
 
         bytes32 replacement = site.attempt(3).requestId;
@@ -74,15 +75,23 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         archivedWish(3, 0, 3, "add sun");
     }
 
-    // Characterize the landed controller: an explicit failure bypasses the silent-attempt delay.
-    function testReportedFailureAllowsRetryAtOneDayMinusOneSecond() public {
+    // liveness-4: an explicit failure no longer bypasses the one-day delay.
+    function testReportedFailureRetryWaitsExactlyOneDayFromSend() public {
         bytes32 published = publishFirst();
         contribute(BOB, "add rain", PRICE, true);
         Changeme.Attempt memory failed = site.attempt(2);
         failure(failed.requestId, 2);
         require(site.attempt(2).status == Changeme.AttemptStatus.Failed, "failure status");
         require(site.attempt(2).failureReason == keccak256("fixture failure"), "failure reason");
-        vm.warp(uint256(failed.sentAt) + 1 days - 1);
+        uint256 readyAt = uint256(failed.sentAt) + 1 days;
+        vm.warp(readyAt - 1);
+        vm.prank(SPONSOR);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, readyAt));
+        site.retry(JOB2, PRICE);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, readyAt));
+        site.skip();
+        require(site.activeAttempt() == 2 && imd.balanceOf(SPONSOR) == 100 ether, "early recovery changed state");
+        vm.warp(readyAt);
         require(sponsoredRetry(JOB2, PRICE) == 3 && site.attempt(3).round == 2, "failed retry");
         require(site.attempt(2).status == Changeme.AttemptStatus.Failed, "lost failure history");
         require(imd.balanceOf(BOB) == 100 ether - PRICE, "contributor paid for retry");
@@ -95,6 +104,9 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         contribute(BOB, "add rain", PRICE, true);
         Changeme.Attempt memory failed = site.attempt(2);
         failure(failed.requestId, 2);
+        vm.warp(uint256(failed.sentAt) + 1 days - 1);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, uint256(failed.sentAt) + 1 days));
+        site.skip();
         vm.warp(uint256(failed.sentAt) + 1 days);
         vm.prank(ALICE);
         site.skip();
@@ -111,7 +123,13 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         contribute(ALICE, "add sun", PRICE, false);
         failure(site.attempt(2).requestId, 1);
         require(site.attempt(2).status == Changeme.AttemptStatus.Refused, "refusal status");
-
+        uint256 readyAt = uint256(site.attempt(2).sentAt) + 1 days;
+        vm.warp(readyAt - 1); // liveness-4: a refusal waits a full day too
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, readyAt));
+        site.skip();
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, readyAt));
+        site.retry("", PRICE);
+        vm.warp(readyAt);
         vm.prank(BOB);
         site.skip();
         require(site.activeAttempt() == 3 && site.totalSponsored() == 0, "pooled recovery after refusal");
@@ -150,7 +168,8 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         vm.expectRevert(abi.encodeWithSelector(Changeme.ParentRequired.selector));
         site.retry("", PRICE);
         require(sponsoredRetry(JOB1, 0.6 ether) == 2, "unproven success did not recover");
-        require(site.activeAttempt() == 2 && site.attempt(2).round == 2, "open round not sent");
+        require(site.recoveringRound() == 2 && site.attempt(2).round == 2, "open round not sent");
+        require(site.activeAttempt() == 0, "candidate took the lock");
         same(site.attempt(2).parentJobId, JOB1);
         contains(intake.lastBody(), bytes("add sun"));
         require(site.openRound() == 3 && site.openPool() == PRICE, "retry spent queued funds");
@@ -242,7 +261,7 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         expectHead(Changeme.HeadMode.Unknown, "");
         require(!site.dispatch(), "full round spent pool with unknown head");
         require(sponsoredRetry(JOB1, PRICE) == 2, "full open round did not recover");
-        require(site.openRound() == 3 && site.activeAttempt() == 2, "full round not sealed");
+        require(site.openRound() == 3 && site.recoveringRound() == 2 && site.activeAttempt() == 0, "full round not sealed");
         require(site.round(2).wishCount == count && site.round(2).attemptCount == 1, "full round altered");
         require(site.openPool() == count * MIN && site.totalSupply() == count + 1, "pool or receipts changed");
         require(imd.balanceOf(BOB) == 100 ether - count * MIN, "full batch charged again");

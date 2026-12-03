@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+import {Changeme} from "../../src/Changeme.sol";
+import {LifecycleFixture} from "../lifecycle/Fixture.sol";
+
+/// @notice Regression tests for liveness-4 (one-day rule for every active status) and funds-2
+/// (wrong-parent candidates cannot take the sole recovery slot). See docs/security/RECOVERY.md.
+contract RecoveryControlTest is LifecycleFixture {
+    address internal constant ATTACKER = address(0xBAD);
+    string internal constant WRONG = "99999999-9999-9999-9999-999999999999";
+
+    /// Version 1 proven as JOB1, round 2 sent from the pool with parent JOB1 and then failed.
+    function failedRoundTwo(uint8 status) private returns (uint256 readyAt) {
+        publishFirst();
+        contribute(BOB, "add rain", PRICE, true);
+        failure(site.attempt(2).requestId, status);
+        readyAt = uint256(site.attempt(2).sentAt) + 1 days;
+        imd.mint(ATTACKER, 100 ether);
+        vm.prank(ATTACKER);
+        imd.approve(address(site), 100 ether);
+    }
+
+    function candidate(address sponsor, string memory parent) private returns (uint256 id) {
+        uint256 pool = site.openPool();
+        uint256 balance = imd.balanceOf(sponsor);
+        vm.prank(sponsor);
+        id = site.retry(parent, PRICE);
+        Changeme.Attempt memory a = site.attempt(id);
+        require(a.sponsor == sponsor && !a.parentProven && a.status == Changeme.AttemptStatus.Pending, "candidate");
+        require(site.activeAttempt() == 0 && site.newestCandidate() == id, "candidate holds the lock");
+        require(site.openPool() == pool && imd.balanceOf(sponsor) == balance - PRICE, "not sponsor-only");
+        same(a.parentJobId, parent);
+        order(CONTINUE, PRICE);
+    }
+
+    function expectHead(Changeme.HeadMode expected, string memory parent) private view {
+        (Changeme.HeadMode mode, string memory p) = site.head();
+        require(mode == expected, "head mode");
+        same(p, parent);
+    }
+
+    // funds-2: the attacker front-runs with a wrong UUID; the honest sponsor recovers in the same block.
+    function testWrongParentFrontRunDoesNotLockHonestRecovery() public {
+        uint256 readyAt = failedRoundTwo(2);
+        vm.warp(readyAt);
+        uint256 bad = candidate(ATTACKER, WRONG);
+        require(site.recoveringRound() == 2 && site.attempt(bad).round == 2, "recovering round");
+        expectHead(Changeme.HeadMode.Unknown, "");
+        uint256 good = candidate(SPONSOR, JOB2); // same timestamp: no fresh attacker timeout
+        failure(site.attempt(bad).requestId, 1); // wrong parent refused
+        require(site.attempt(bad).status == Changeme.AttemptStatus.Refused, "bad candidate refused");
+        require(site.recoveringRound() == 2, "refused candidate ended recovery");
+        expectHead(Changeme.HeadMode.Unknown, "");
+
+        bytes32 req = site.attempt(good).requestId;
+        success(req, document(JOB3));
+        require(site.recoveringRound() == 0 && site.headAttempt() == good, "honest candidate did not win");
+        site.proveJob(good, document(JOB3));
+        version(2, 2, good, req, JOB3);
+        expectHead(Changeme.HeadMode.Continue, JOB3);
+        require(imd.balanceOf(BOB) == 100 ether - PRICE, "contributor charged again");
+        require(imd.balanceOf(ATTACKER) == 100 ether - PRICE, "attacker loss is its own");
+        require(site.totalSponsored() == 2 * PRICE && site.totalSupply() == 2, "sponsor ledger or receipts");
+        archivedWish(2, 0, 2, "add rain");
+        account();
+    }
+
+    // Repeated malicious candidates never block an honest candidate at any time.
+    function testRepeatedMaliciousCandidatesKeepHonestPathOpen() public {
+        uint256 readyAt = failedRoundTwo(2);
+        vm.warp(readyAt);
+        uint256 last;
+        for (uint256 i; i < 5; ++i) {
+            last = candidate(ATTACKER, WRONG);
+            if (i % 2 == 1) failure(site.attempt(last).requestId, 2); // the newest stays silent
+            vm.warp(block.timestamp + 6 hours);
+        }
+        contribute(ALICE, "add sun", PRICE, false); // the pool waits, never spent on a guessed parent
+        require(site.openPool() == PRICE && site.activeAttempt() == 0, "pool spent while recovering");
+        uint256 good = candidate(SPONSOR, JOB2);
+        bytes32 req = site.attempt(good).requestId;
+        success(req, document(JOB3));
+        site.proveJob(good, document(JOB3)); // proof dispatches the waiting pooled round from JOB3
+        version(2, 2, good, req, JOB3);
+        uint256 next = site.activeAttempt();
+        require(next == good + 1 && site.attempt(next).parentProven && site.attempt(next).round == 3, "pool resumed");
+        same(site.attempt(next).parentJobId, JOB3);
+        order(CONTINUE, PRICE);
+        // the attacker's last pending candidate reports late: stale, closed, nothing moves
+        success(site.attempt(last).requestId, document(WRONG));
+        require(site.attempt(last).status == Changeme.AttemptStatus.Abandoned, "late candidate not closed");
+        require(site.versionCount() == 2 && site.activeAttempt() == next, "late candidate moved state");
+    }
+
+    function testHonestSuccessFirstThenWrongCandidateSuccessIsStale() public {
+        vm.warp(failedRoundTwo(2));
+        uint256 bad = candidate(ATTACKER, WRONG);
+        uint256 good = candidate(SPONSOR, JOB2);
+        success(site.attempt(good).requestId, document(JOB3));
+        success(site.attempt(bad).requestId, document(WRONG));
+        require(site.attempt(bad).status == Changeme.AttemptStatus.Abandoned, "loser not closed");
+        require(site.versionCount() == 2 && site.headAttempt() == good, "loser became a version");
+        account();
+    }
+
+    // Residual recovery-r1 (open): the first successful candidate wins even if its parent was wrong.
+    // Only the sponsor's own payment backed it; contributors' pool and old versions are untouched.
+    function testWrongCandidateSuccessFirstWinsWithSponsorFundsOnly() public {
+        vm.warp(failedRoundTwo(2));
+        uint256 bad = candidate(ATTACKER, WRONG);
+        uint256 good = candidate(SPONSOR, JOB2);
+        uint256 pool = site.openPool();
+        success(site.attempt(bad).requestId, document(JOB2));
+        success(site.attempt(good).requestId, document(JOB3));
+        require(site.headAttempt() == bad && site.versionCount() == 2, "first success not canonical");
+        require(site.attempt(good).status == Changeme.AttemptStatus.Abandoned, "late honest not closed");
+        require(!site.attempt(bad).parentProven && site.openPool() == pool, "contributor funds touched");
+        version(1, 1, 1, site.attempt(1).requestId, JOB1);
+        account();
+    }
+
+    function testReportedFailureRecoveryBeforeAndExactlyAtOneDay() public {
+        uint256 readyAt = failedRoundTwo(2);
+        vm.warp(readyAt - 1);
+        vm.prank(ATTACKER);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, readyAt));
+        site.retry(WRONG, PRICE);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, readyAt));
+        site.skip();
+        vm.warp(readyAt);
+        candidate(ATTACKER, WRONG);
+    }
+
+    function testRefusalWaitsOneDayThenSkipsWithoutPayment() public {
+        uint256 readyAt = failedRoundTwo(1);
+        contribute(ALICE, "add sun", PRICE, false);
+        vm.warp(readyAt - 1);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, 2, readyAt));
+        site.skip();
+        vm.warp(readyAt);
+        uint256 sponsored = site.totalSponsored();
+        site.skip();
+        require(site.totalSponsored() == sponsored && site.round(2).state == Changeme.RoundState.Skipped, "skip");
+        require(site.activeAttempt() == 3 && site.attempt(3).parentProven, "pool did not continue proven head");
+        same(site.attempt(3).parentJobId, JOB1);
+        order(CONTINUE, PRICE);
+    }
+
+    // A recovering round can be skipped for free once its newest candidate had a full day.
+    function testSkipRecoveringRoundAfterNewestCandidateDayWithoutPayment() public {
+        vm.warp(failedRoundTwo(2));
+        candidate(ATTACKER, WRONG);
+        vm.warp(block.timestamp + 12 hours);
+        uint256 good = candidate(SPONSOR, JOB2);
+        uint256 readyAt = uint256(site.attempt(good).sentAt) + 1 days;
+        vm.warp(readyAt - 1);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.NotRecoverableYet.selector, good, readyAt));
+        site.skip();
+        vm.warp(readyAt);
+        uint256 sponsored = site.totalSponsored();
+        uint256 spent = site.totalSpent();
+        vm.prank(BOB);
+        site.skip();
+        require(site.recoveringRound() == 0 && site.round(2).state == Changeme.RoundState.Skipped, "not skipped");
+        require(site.totalSponsored() == sponsored && site.totalSpent() == spent, "skip paid");
+        success(site.attempt(good).requestId, document(JOB3)); // too late: stale
+        require(site.versionCount() == 1 && site.attempt(good).status == Changeme.AttemptStatus.Abandoned, "late");
+        archivedWish(2, 0, 2, "add rain");
+        version(1, 1, 1, site.attempt(1).requestId, JOB1);
+        account();
+    }
+
+    // Silent anchor: candidate recovery at one day; the anchor's late failure report is stale.
+    function testSilentAnchorLateFailureIsStaleDuringRecovery() public {
+        publishFirst();
+        contribute(BOB, "add rain", PRICE, true);
+        bytes32 anchor = site.attempt(2).requestId;
+        vm.warp(uint256(site.attempt(2).sentAt) + 1 days);
+        uint256 good = candidate(SPONSOR, JOB2);
+        require(site.attempt(2).status == Changeme.AttemptStatus.Abandoned, "anchor not abandoned");
+        failure(anchor, 2);
+        require(site.attempt(2).status == Changeme.AttemptStatus.Abandoned && site.recoveringRound() == 2, "stale");
+        failure(site.attempt(good).requestId, 2); // the candidate fails: round stays recoverable
+        require(site.attempt(good).status == Changeme.AttemptStatus.Failed && site.recoveringRound() == 2, "kept");
+        uint256 again = candidate(SPONSOR, JOB2); // retry with no lock or wait
+        success(site.attempt(again).requestId, document(JOB3));
+        site.proveJob(again, document(JOB3));
+        version(2, 2, again, site.attempt(again).requestId, JOB3);
+    }
+
+    // An unprovable success is recovered by candidates RECOVERY_DELAY after settlement, never earlier.
+    function testUnprovableSuccessCandidateAtSettledPlusOneDay() public {
+        contribute(ALICE, "add a sky", PRICE, true);
+        success(site.attempt(1).requestId, bytes('{"status":"built"}'));
+        contribute(BOB, "add rain", PRICE, false);
+        uint256 readyAt = uint256(site.attempt(1).settledAt) + 1 days;
+        vm.warp(readyAt - 1);
+        vm.prank(SPONSOR);
+        vm.expectRevert(abi.encodeWithSelector(Changeme.HeadNeedsProof.selector, 1));
+        site.retry(JOB1, PRICE);
+        vm.warp(readyAt);
+        uint256 id = candidate(SPONSOR, JOB1);
+        require(site.recoveringRound() == 2 && site.openPool() == PRICE, "pool used for a guessed parent");
+        success(site.attempt(id).requestId, document(JOB2));
+        site.proveJob(id, document(JOB2));
+        version(2, 2, id, site.attempt(id).requestId, JOB2);
+    }
+}

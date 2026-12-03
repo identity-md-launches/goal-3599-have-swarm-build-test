@@ -205,7 +205,8 @@ contract CallbackSettlementTest is LifecycleFixture {
 
         bytes32 late = keccak256(document(JOB1));
         require(writerComplete(r1, 0, late, URI, abi.encode(r1, late, URI)), "late delivered");
-        require(site.versionCount() == 0 && pending(2), "late report replaced current state");
+        require(site.versionCount() == 0 && site.recoveringRound() == 1, "late report replaced current state");
+        require(site.attempt(2).status == Changeme.AttemptStatus.Pending, "candidate settled");
         require(site.attempt(1).status == Changeme.AttemptStatus.Abandoned, "late report revived attempt");
 
         success(r2, document(JOB2));
@@ -254,7 +255,7 @@ contract CallbackSettlementTest is LifecycleFixture {
         vm.warp(readyAt);
         vm.prank(SPONSOR);
         site.retry("", type(uint256).max);
-        require(site.activeAttempt() == 2 && site.attempt(1).status == Changeme.AttemptStatus.Abandoned, "retried");
+        require(site.recoveringRound() == 1 && site.attempt(1).status == Changeme.AttemptStatus.Abandoned, "retried");
         success(site.attempt(2).requestId, document(JOB2));
         require(site.versionCount() == 1 && site.round(1).version == 1, "recovered round built");
         require(completedAtIntake(r), "first request stays completed");

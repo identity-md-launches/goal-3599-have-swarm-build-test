@@ -152,6 +152,13 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     uint256 public openPool;
     /// @notice Attempt waiting for a callback or for retry/skip; zero when idle.
     uint256 public activeAttempt;
+    /// @notice Round accepting caller-funded recovery candidates; zero when none (funds-2). Candidates
+    /// never hold `activeAttempt`: any sponsor may add one at any time while this is set.
+    uint256 public recoveringRound;
+    /// @notice Newest candidate of `recoveringRound`; a free skip of that round waits for its sentAt + RECOVERY_DELAY.
+    uint256 public newestCandidate;
+    /// @notice Attempt that names the project head: the newest canonical attempt or winning candidate.
+    uint256 public headAttempt;
     /// @notice Attempts are numbered 1..attemptCount, in send order.
     uint256 public attemptCount;
     /// @notice Versions (successful builds) are numbered 1..versionCount; the newest is shown.
@@ -217,20 +224,22 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     // ================================================================== recovery
 
     /// @notice Pay a new attempt yourself, at the live quote (at most `maxPrice`). Allowed when
-    /// (a) the active attempt failed, or was sent at least RECOVERY_DELAY ago without reporting:
-    ///     the same round is sent again; or
+    /// (a) the active attempt was sent at least RECOVERY_DELAY ago and has not succeeded (pending,
+    ///     refused or failed alike: liveness-4): the same round is sent again; or
     /// (b) nothing is running but the project head is unknown (including a success still unproven
     ///     RECOVERY_DELAY after settlement),
     ///     or the open round is full and the pool cannot cover the quote: the open round is sent.
     /// Contributors are never charged again. `parentJobId` must be empty unless the head is
     /// unknown; then pass the project's newest job id (empty opens a new project, only allowed
-    /// before any version exists). A wrong parent risks only the caller's payment.
+    /// before any version exists). With an unknown head the attempt is a recovery candidate
+    /// (funds-2): it never takes `activeAttempt`, the round stays in `recoveringRound`, any other
+    /// sponsor may add a candidate at once, and the first candidate whose success reaches this
+    /// contract becomes the version. A wrong parent risks only the caller's payment.
     function retry(string calldata parentJobId, uint256 maxPrice) external nonReentrant returns (uint256 attemptId) {
         (HeadMode mode, string memory parent, bool proven) = _head();
-        if (mode == HeadMode.NeedsProof) revert HeadNeedsProof(attemptCount);
+        if (mode == HeadMode.NeedsProof) revert HeadNeedsProof(headAttempt);
         bool headUnknown = mode == HeadMode.Unknown;
         if (headUnknown) {
-            proven = false;
             if (bytes(parentJobId).length == 0) {
                 if (versionCount != 0) revert ParentRequired();
                 mode = HeadMode.Open;
@@ -247,36 +256,52 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         if (!ok) revert PriceUnavailable(action);
         if (price > maxPrice) revert PriceAboveMax(price, maxPrice);
 
-        uint256 roundId;
-        uint256 active = activeAttempt;
-        if (active != 0) {
-            _requireRecoverable(active);
-            roundId = _attempts[active].round;
-            _closeActive(active);
-        } else {
-            roundId = openRound;
-            uint256 count = _rounds[roundId].wishCount;
-            if (count == 0) revert EmptyRound(roundId);
-            // Idle: only when the head is unknown, or a full round's pool cannot pay the quote.
-            if (!headUnknown && !(count >= MAX_ROUND_WISHES && openPool < price)) revert RetryNotNeeded();
-            _sealOpenRound(0);
+        // funds-2: a round under recovery takes another candidate at once, without any lock.
+        uint256 roundId = recoveringRound;
+        if (roundId == 0) {
+            uint256 active = activeAttempt;
+            if (active != 0) {
+                _requireRecoverable(active);
+                roundId = _attempts[active].round;
+                _closeActive(active);
+            } else {
+                roundId = openRound;
+                uint256 count = _rounds[roundId].wishCount;
+                if (count == 0) revert EmptyRound(roundId);
+                // Idle: only when the head is unknown, or a full round's pool cannot pay the quote.
+                if (!headUnknown && !(count >= MAX_ROUND_WISHES && openPool < price)) revert RetryNotNeeded();
+                _sealOpenRound(0);
+            }
+            if (headUnknown) recoveringRound = roundId;
         }
         _pull(msg.sender, price);
         totalSponsored += price;
+        // `proven` is false exactly when the head is unknown: the attempt is then a candidate.
         attemptId = _send(roundId, mode == HeadMode.Continue, parent, proven, price, msg.sender);
+        if (headUnknown) newestCandidate = attemptId;
     }
 
-    /// @notice Give up on the active round once it failed, or RECOVERY_DELAY after it was sent.
+    /// @notice Give up on the active round RECOVERY_DELAY after it was sent, whatever it reported.
     /// Its wishes and receipts stay in the archive; the last good version stays selected.
     /// Then the next round is sent from the pool if possible.
+    /// A round under candidate recovery may be skipped RECOVERY_DELAY after its newest candidate was
+    /// sent; candidates still running then become stale.
     function skip() external nonReentrant {
-        uint256 active = activeAttempt;
-        if (active == 0) revert NothingToRecover();
-        _requireRecoverable(active);
-        uint256 roundId = _attempts[active].round;
-        _closeActive(active);
+        uint256 id = activeAttempt;
+        uint256 roundId = recoveringRound;
+        if (id != 0) {
+            _requireRecoverable(id);
+            roundId = _attempts[id].round;
+            _closeActive(id);
+        } else if (roundId != 0) {
+            id = newestCandidate;
+            _requireRecoverable(id);
+            recoveringRound = 0;
+        } else {
+            revert NothingToRecover();
+        }
         _rounds[roundId].state = RoundState.Skipped;
-        emit RoundSkipped(roundId, active, msg.sender);
+        emit RoundSkipped(roundId, id, msg.sender);
         _tryDispatch(type(uint256).max);
     }
 
@@ -297,7 +322,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         string memory jobId = _topLevelJobId(resultDocument);
         a.jobId = jobId;
         emit JobProven(attemptId, _rounds[a.round].version, jobId);
-        if (attemptId == attemptCount) _tryDispatch(type(uint256).max);
+        if (attemptId == headAttempt) _tryDispatch(type(uint256).max);
     }
 
     // ================================================================== Intake callbacks
@@ -309,14 +334,14 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     function onResult(bytes32 requestId, bytes32 resultHash, string calldata uri) external {
         uint256 id = _callbackAttempt(requestId);
         Attempt storage a = _attempts[id];
-        if (id != activeAttempt || a.status != AttemptStatus.Pending) {
-            emit StaleCallback(id, requestId, true);
-            return;
-        }
+        if (!_live(id, a, requestId, true)) return;
         a.status = AttemptStatus.Succeeded;
         a.settledAt = uint40(block.timestamp);
         a.resultHash = resultHash;
+        // The canonical attempt or the first successful candidate of the recovering round.
         activeAttempt = 0;
+        recoveringRound = 0;
+        headAttempt = id;
         uint256 v = ++versionCount;
         _versionAttempt[v] = id;
         Round storage r = _rounds[a.round];
@@ -331,15 +356,25 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     function onFailure(bytes32 requestId, uint8 status, bytes32 reason, uint16, uint16, bytes calldata) external {
         uint256 id = _callbackAttempt(requestId);
         Attempt storage a = _attempts[id];
-        if (id != activeAttempt || a.status != AttemptStatus.Pending) {
-            emit StaleCallback(id, requestId, false);
-            return;
-        }
+        if (!_live(id, a, requestId, false)) return;
+        // A failed candidate changes nothing else: the round stays open to other candidates.
         a.status = status == IntakeBinding.REFUSED ? AttemptStatus.Refused : AttemptStatus.Failed;
         a.settledAt = uint40(block.timestamp);
         a.failureStatus = status;
         a.failureReason = reason;
         emit AttemptFailed(a.round, id, requestId, status, reason);
+    }
+
+    /// @dev A report settles only a pending canonical attempt or a pending candidate of the recovering
+    /// round. Any other pending attempt (a candidate that lost or whose round was skipped) is closed.
+    function _live(uint256 id, Attempt storage a, bytes32 requestId, bool ok) private returns (bool) {
+        if (a.status == AttemptStatus.Pending) {
+            if (id == activeAttempt || a.round == recoveringRound) return true;
+            a.status = AttemptStatus.Abandoned;
+            a.settledAt = uint40(block.timestamp);
+        }
+        emit StaleCallback(id, requestId, ok);
+        return false;
     }
 
     /// @dev Caller is Intake, the ID is one of ours, and Intake records it as our completed request.
@@ -448,7 +483,11 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         a.sentAt = uint40(block.timestamp);
         a.paid = uint128(price);
         a.parentJobId = parent;
-        activeAttempt = id;
+        if (proven) {
+            // Canonical: holds the single active slot and names the head. Candidates hold neither.
+            activeAttempt = id;
+            headAttempt = id;
+        }
         totalSpent += price;
 
         bytes32 requestId = IntakeBinding.submit(action, body, price);
@@ -467,16 +506,15 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     }
 
     function _requireRecoverable(uint256 active) private view {
-        Attempt storage a = _attempts[active];
-        if (a.status == AttemptStatus.Pending) {
-            uint256 readyAt = uint256(a.sentAt) + RECOVERY_DELAY;
-            if (block.timestamp < readyAt) revert NotRecoverableYet(active, readyAt);
-        }
+        // liveness-4: Pending, Refused and Failed alike wait a full day from sentAt.
+        uint256 readyAt = uint256(_attempts[active].sentAt) + RECOVERY_DELAY;
+        if (block.timestamp < readyAt) revert NotRecoverableYet(active, readyAt);
     }
 
-    /// @dev Derived from the newest attempt only, because builds are serialized.
+    /// @dev Derived from headAttempt only (canonical builds are serialized); unknown while candidates run.
     function _head() private view returns (HeadMode mode, string memory parent, bool proven) {
-        uint256 last = attemptCount;
+        if (recoveringRound != 0) return (HeadMode.Unknown, "", false);
+        uint256 last = headAttempt;
         if (last == 0) return (HeadMode.Open, "", true);
         Attempt storage a = _attempts[last];
         if (a.status == AttemptStatus.Succeeded) {

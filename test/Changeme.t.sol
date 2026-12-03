@@ -291,6 +291,7 @@ contract ChangemeTest {
         (Changeme.HeadMode mode,) = c.head();
         _ok(mode == Changeme.HeadMode.Unknown, "head unknown after failure");
         uint256 aliceBefore = token.balanceOf(ALICE);
+        vm.warp(block.timestamp + 1 days); // liveness-4: a reported failure still waits one day
 
         _give(CAROL, PRICE);
         vm.prank(CAROL);
@@ -336,6 +337,7 @@ contract ChangemeTest {
         _eq(at, 1, "still attempt 1");
 
         _give(CAROL, PRICE);
+        vm.warp(block.timestamp + 1 days);
         vm.prank(CAROL);
         vm.expectRevert(Changeme.ParentRequired.selector);
         c.retry("", PRICE);
@@ -354,7 +356,8 @@ contract ChangemeTest {
         _contribute(BOB, "v two", PRICE, PRICE);
         _contribute(CAROL, "v three", PRICE, PRICE); // waits in round 3
         _fail(2, 1); // refused: no job created, head unchanged
-        c.skip(); // reported failure: no wait; then pool sends round 3
+        vm.warp(block.timestamp + 1 days); // liveness-4: refusal also waits sentAt + one day
+        c.skip(); // then pool sends round 3
         _ok(c.round(2).state == Changeme.RoundState.Skipped, "round 2 skipped");
         Changeme.Attempt memory a = c.attempt(3);
         _ok(a.round == 3 && a.continuation && a.parentProven, "round 3 from pool");
