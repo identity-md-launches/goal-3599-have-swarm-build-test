@@ -186,7 +186,8 @@ contract ChangemeTest {
         }
         (uint256 id, bool sent) = _contribute(CAROL, "one more", 0.1 ether, PRICE);
         _ok(!sent, "pending build still holds slot");
-        _eq(c.roundOf(id), 3, "full round rolls over");
+        // funding-r3: at a 0.5 quote every five 0.1 wishes seal a batch: rounds 2..11, then round 12.
+        _eq(c.roundOf(id), 12, "funded rounds roll over");
     }
 
     // ------------------------------------------------------------------ concurrency and serialization

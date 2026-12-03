@@ -248,10 +248,12 @@ contract LifecycleRecoveryTest is LifecycleFixture {
         contribute(ALICE, "add rain", PRICE, true);
         success(site.attempt(1).requestId, document(JOB1));
         uint256 count = site.MAX_ROUND_WISHES();
+        intake.setPrice(CONTINUE, address(imd), count * MIN); // only the 50-wish cap seals round 2
         for (uint256 i; i < count; ++i) {
             contribute(BOB, "add sun", MIN, false);
         }
         contribute(BOB, "one more", MIN, false);
+        intake.setPrice(CONTINUE, address(imd), PRICE);
         uint256 readyAt = uint256(site.attempt(1).settledAt) + site.RECOVERY_DELAY();
         vm.warp(readyAt - 1);
         vm.expectRevert(abi.encodeWithSelector(Changeme.HeadNeedsProof.selector, 1));

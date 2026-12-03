@@ -97,7 +97,8 @@ contract FundingExitTest is LifecycleFixture {
         vm.expectRevert(abi.encodeWithSelector(Changeme.ShortfallUnavailable.selector));
         site.fundShortfall(2, PRICE);
         require(site.totalSponsored() == 0 && site.activeAttempt() == 1, "failed recovery changed state");
-        claim(ALICE, 50, MIN);
+        claim(ALICE, 50, 0.09 ether); // the 0.5 send was shared pro rata over 50 wishes of 0.1
+
     }
 
     function testRecoverySubmissionFailureRollsBackSpendAndStillAllowsRefund() public {
@@ -229,17 +230,20 @@ contract FundingExitTest is LifecycleFixture {
         contribute(ALICE, "first", 0.4 ether, false);
         contribute(BOB, "second", 0.3 ether, false);
         contribute(ALICE, "third", 0.2 ether, false);
-        intake.setPrice(OPEN, address(imd), PRICE);
+        // funding-r3: the quote fell to half the credit; the surplus (0.45) exceeds the last wish's credit
+        // (0.2), so every wish pays the same share instead of the first ones paying for all.
+        intake.setPrice(OPEN, address(imd), 0.45 ether);
         require(site.dispatch(), "send");
-        require(site.unspentContribution(1) == 0, "first not spent");
-        require(site.unspentContribution(2) == 0.2 ether, "wrong partial spend");
-        require(site.unspentContribution(3) == 0.2 ether, "wrong surplus");
+        require(site.unspentContribution(1) == 0.2 ether, "wrong pro rata first");
+        require(site.unspentContribution(2) == 0.15 ether, "wrong pro rata second");
+        require(site.unspentContribution(3) == 0.1 ether, "wrong pro rata third");
         success(site.attempt(1).requestId, document(JOB1));
         vm.warp(deadline(2));
-        claim(BOB, 2, 0.2 ether);
-        claim(ALICE, 3, 0.2 ether);
-        require(!cancelled(2) && !cancelled(3), "built wishes cancelled");
-        require(site.versionCount() == 1 && site.totalSpent() == PRICE, "spent IMD refunded");
+        claim(ALICE, 1, 0.2 ether);
+        claim(BOB, 2, 0.15 ether);
+        claim(ALICE, 3, 0.1 ether);
+        require(!cancelled(1) && !cancelled(2) && !cancelled(3), "built wishes cancelled");
+        require(site.versionCount() == 1 && site.totalSpent() == 0.45 ether, "spent IMD refunded");
         vm.prank(ALICE);
         vm.expectRevert(abi.encodeWithSelector(Changeme.NoCredit.selector, 1));
         site.refund(1);

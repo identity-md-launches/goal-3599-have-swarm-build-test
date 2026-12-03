@@ -129,11 +129,15 @@ contract FundingModelTest is LifecycleFixture {
         intake.setPrice(OPEN, address(imd), quote);
         intake.setPrice(CONTINUE, address(imd), quote);
         require(site.dispatch(), "model send");
+        // Receipt order; a surplus at least the newest receipt's credit is shared pro rata (funding-r3).
         uint256 left = quote;
+        Entry memory newest = entries[entries.length - 1];
+        bool share = funds - quote >= newest.amount - newest.refunded;
         for (uint256 i; i < entries.length && left != 0; ++i) {
             uint256 credit = entries[i].amount - entries[i].refunded;
-            uint256 used = left < credit ? left : credit;
+            uint256 used = share ? credit * left / funds : left < credit ? left : credit;
             entries[i].spent = used;
+            funds -= credit;
             left -= used;
         }
         require(left == 0, "model funding");

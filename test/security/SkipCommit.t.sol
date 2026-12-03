@@ -243,7 +243,7 @@ contract SkipCommitTest {
         require(site.attempt(1).status == Changeme.AttemptStatus.Refused, "attempt 1 not refused");
         (uint256 second, bool sent) = contribute(BOB, "add sun", PRICE);
         require(second == 2 && !sent, "round 2 did not wait");
-        require(site.openRound() == 2 && site.nextRound() == 2, "round 2 is not the waiting head");
+        require(site.openRound() == 3 && site.nextRound() == 2, "round 2 is not the sealed waiting head");
         require(site.activeAttempt() == 1, "refused attempt lost the slot");
 
         uint256 readyAt = uint256(site.attempt(1).sentAt) + 1 days;
@@ -405,7 +405,7 @@ contract SkipCommitTest {
         require(candidate == 3 && site.recoveringRound() == 2 && site.activeAttempt() == 0, "no recovery");
 
         (, sent) = contribute(CAROL, "add sun", PRICE); // round 3 funded, waits behind recovery
-        require(!sent && site.nextRound() == 3 && site.openRound() == 3, "round 3 state");
+        require(!sent && site.nextRound() == 3 && site.openRound() == 4, "round 3 state");
 
         uint256 readyAt = uint256(site.attempt(candidate).sentAt) + 1 days;
         vm.warp(readyAt - 1);

@@ -393,6 +393,7 @@ contract ProofBoundaryTest is LifecycleFixture {
         contribute(ALICE, "add a sky", PRICE, true);
         success(site.attempt(1).requestId, doc);
         bytes memory wish = abi.encodePacked("a", _repeat('"', 139));
+        if (fullRound) intake.setPrice(CONTINUE, address(imd), 50 * MIN); // one batch of 50 wishes
         for (uint256 i; i < (fullRound ? 50 : 0); ++i) {
             vm.prank(BOB);
             site.contribute(string(wish), MIN, type(uint256).max);

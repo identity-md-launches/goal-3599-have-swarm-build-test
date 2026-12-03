@@ -64,7 +64,8 @@ contract LifecyclePaymentsTest is LifecycleFixture {
         require(!site.dispatch(), "dispatched without head proof");
         site.proveJob(1, document(JOB1));
         require(site.activeAttempt() == 0 && site.openPool() == 0.3 ether, "old surplus funded next round");
-        require(site.unspentContribution(1) == MIN && site.unspentContribution(2) == MIN, "wrong surplus attribution");
+        // funding-r3: the quote fell by more than the last wish's credit, so the send was shared pro rata (3/5).
+        require(site.unspentContribution(1) == 0.16 ether && site.unspentContribution(2) == 0.04 ether, "wrong surplus attribution");
         require(site.unspentContribution(3) == MIN, "next wish was charged early");
         contribute(BOB, "another", 0.2 ether, true);
         order(CONTINUE, 0.3 ether);

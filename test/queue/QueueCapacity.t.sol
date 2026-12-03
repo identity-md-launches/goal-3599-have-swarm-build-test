@@ -7,6 +7,8 @@ import {LifecycleFixture} from "../lifecycle/Fixture.sol";
 contract QueueCapacityTest is LifecycleFixture {
     function testPendingAdmits51And101ThenDispatchesInOrder() public {
         contribute(ALICE, "start", PRICE, true);
+        uint256 quote = 50 * MIN; // only the 50-wish cap seals these batches
+        intake.setPrice(CONTINUE, address(imd), quote);
         for (uint256 i = 1; i <= 101; ++i) {
             contribute(i % 2 == 0 ? ALICE : BOB, wish(i), MIN, false);
             if (i == 51 || i == 101) {
@@ -28,25 +30,27 @@ contract QueueCapacityTest is LifecycleFixture {
             }
         }
 
-        intake.setPrice(CONTINUE, address(imd), MIN);
         finish(1, JOB1);
-        for (uint256 r = 2; r <= 4; ++r) {
+        for (uint256 r = 2; r <= 3; ++r) {
             require(site.activeAttempt() == r && site.attempt(r).round == r, "FIFO dispatch violated");
             require(site.nextRound() == r + 1 && intake.nonce() == r, "sent more than once");
-            order(CONTINUE, MIN);
+            order(CONTINUE, quote);
             contains(intake.lastBody(), bytes(wish((r - 2) * 50 + 1)));
             finish(r, r % 2 == 0 ? JOB2 : JOB3);
         }
-        require(site.versionCount() == 4 && site.activeAttempt() == 0, "wrong final canonical state");
-        require(site.openRound() == 5 && site.nextRound() == 5 && site.totalSupply() == 102, "wrong empty queue");
-        require(site.unspentContribution(2) == 0 && site.unspentContribution(3) == MIN, "wrong FIFO spend");
-        require(site.unspentContribution(52) == 0 && site.unspentContribution(53) == MIN, "wrong second FIFO spend");
-        require(site.openPool() == 98 * MIN, "surplus consumed by later build");
+        // The unsealed one-wish tail waits for more credit; sealed batches paid every wish in full.
+        require(site.versionCount() == 3 && site.activeAttempt() == 0, "wrong final canonical state");
+        require(site.openRound() == 4 && site.nextRound() == 4 && site.totalSupply() == 102, "wrong tail");
+        require(site.unspentContribution(2) == 0 && site.unspentContribution(51) == 0, "wrong FIFO spend");
+        require(site.unspentContribution(52) == 0 && site.unspentContribution(101) == 0, "wrong second FIFO spend");
+        require(site.openPool() == MIN && site.unspentContribution(102) == MIN, "tail credit changed");
     }
 
     function testSaturatedNeedsProofAndUnknownRecoverAndSkipInOrder() public {
         contribute(ALICE, "start", PRICE, true);
         success(site.attempt(1).requestId, document(JOB1));
+        uint256 quote = 50 * MIN; // only the 50-wish cap seals these batches
+        intake.setPrice(CONTINUE, address(imd), quote);
         for (uint256 i; i < 101; ++i) contribute(ALICE, "needs proof", MIN, false);
         require(site.openRound() == 4 && site.nextRound() == 2 && !site.dispatch(), "needs proof stopped admission");
         vm.warp(block.timestamp + site.RECOVERY_DELAY());
@@ -54,7 +58,7 @@ contract QueueCapacityTest is LifecycleFixture {
         require(site.openRound() == 5 && site.nextRound() == 2 && !site.dispatch(), "unknown stopped admission");
 
         vm.prank(SPONSOR);
-        uint256 candidate = site.retry(JOB1, PRICE);
+        uint256 candidate = site.retry(JOB1, quote);
         require(site.recoveringRound() == 2 && site.nextRound() == 3, "recovery bypassed head");
         vm.warp(block.timestamp + site.RECOVERY_DELAY());
         site.skip();
@@ -64,7 +68,7 @@ contract QueueCapacityTest is LifecycleFixture {
         require(site.unspentContribution(2) == MIN && site.unspentContribution(51) == MIN, "skip lost principal");
 
         vm.prank(SPONSOR);
-        uint256 next = site.retry(JOB2, PRICE);
+        uint256 next = site.retry(JOB2, quote);
         require(site.attempt(next).round == 3 && site.nextRound() == 4, "retry bypassed head");
         finish(next, JOB3);
         require(site.attempt(next + 1).round == 4 && site.activeAttempt() == next + 1, "proof did not resume FIFO");
@@ -81,7 +85,8 @@ contract QueueCapacityTest is LifecycleFixture {
         for (uint256 i; i < 50; ++i) contribute(ALICE, "old batch", MIN, false);
         contribute(BOB, "new batch", quote, false);
         require(!site.dispatch(), "new batch leapfrogged or funded old batch");
-        require(site.openPool() > quote && site.nextRound() == 1 && site.openRound() == 2, "wrong initial queue");
+        // BOB's full-quote wish seals round 2 on its own (funding-r3).
+        require(site.openPool() > quote && site.nextRound() == 1 && site.openRound() == 3, "wrong initial queue");
 
         vm.expectRevert(abi.encodeWithSelector(Changeme.ShortfallUnavailable.selector));
         site.fundShortfall(2, quote);
@@ -115,13 +120,14 @@ contract QueueCapacityTest is LifecycleFixture {
         bytes memory text = new bytes(140);
         text[0] = "a";
         for (uint256 i = 1; i < text.length; ++i) text[i] = '"';
+        intake.setPrice(CONTINUE, address(imd), 50 * MIN); // one batch of 50 wishes
         for (uint256 i; i < 50; ++i) contribute(BOB, string(text), MIN, false);
         finish(1, JOB1);
         bytes memory body = intake.lastBody();
         require(body.length <= 16_384, "Intake body cap");
         require(site.attempt(2).round == 2 && site.round(2).wishCount == 50, "maximum batch not sent");
         contains(body, bytes('a\\"\\"'));
-        order(CONTINUE, PRICE);
+        order(CONTINUE, 50 * MIN);
         emit log_named_uint("Maximum continuation body bytes", body.length);
     }
 

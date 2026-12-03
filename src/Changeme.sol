@@ -192,6 +192,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     mapping(uint256 => Round) private _rounds;
     mapping(uint256 => Credit) public creditOf;
     mapping(uint256 => uint256) private _cancelledWishes;
+    /// @dev Sum of `creditOf(t).remaining` over the round's receipts (funding-r3).
+    mapping(uint256 => uint256) private _roundCredit;
     mapping(uint256 => Attempt) private _attempts;
     mapping(uint256 => uint256) private _versionAttempt;
     /// @dev keccak256(proven jobId) => version; written only in proveJob (recovery-r1).
@@ -234,8 +236,11 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         // Admission must not take money for an action that is not currently sold. An unknown
         // head before the first version can recover through either open or continue: check both.
         (HeadMode mode,) = _head();
-        _requirePrice(mode == HeadMode.Open ? IntakeBinding.JOB_OPEN : IntakeBinding.JOB_CONTINUE);
-        if (mode == HeadMode.Unknown && versionCount == 0) _requirePrice(IntakeBinding.JOB_OPEN);
+        uint256 price = _requirePrice(mode == HeadMode.Open ? IntakeBinding.JOB_OPEN : IntakeBinding.JOB_CONTINUE);
+        if (mode == HeadMode.Unknown && versionCount == 0) {
+            uint256 openPrice = _requirePrice(IntakeBinding.JOB_OPEN);
+            if (openPrice > price) price = openPrice;
+        }
         uint256 roundId = openRound;
         Round storage r = _rounds[roundId];
 
@@ -244,10 +249,12 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         totalContributed += amount;
         r.contributed += amount;
         r.wishCount += 1;
+        uint256 credit = _roundCredit[roundId] += amount;
         tokenId = _mintReceipt(msg.sender, wish, roundId, amount);
         creditOf[tokenId] = Credit(amount, block.timestamp + RECOVERY_DELAY, false);
         emit Contributed(roundId, tokenId, msg.sender, amount, wish);
-        if (r.wishCount == MAX_ROUND_WISHES) _advanceTail();
+        // funding-r3: a batch is the wishes that together reach the quote (or 50 wishes), build running or not.
+        if (credit >= price || r.wishCount == MAX_ROUND_WISHES) _advanceTail();
 
         if (roundId == nextRound) sent = _dispatch(maxPrice, false);
     }
@@ -277,6 +284,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         amount = c.remaining;
         if (amount == 0) revert NoCredit(tokenId);
         c.remaining = 0;
+        _roundCredit[receipt.round] -= amount;
         if (_rounds[receipt.round].state != RoundState.Built) {
             c.cancelled = true;
             ++_cancelledWishes[receipt.round];
@@ -485,13 +493,9 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     }
 
     /// @notice Unspent, unreclaimed principal available for an Open round's first send. Age does
-    /// not matter. Work is bounded by 50 receipts.
-    function availableFunding(uint256 roundId) public view returns (uint256 amount) {
-        Round storage r = _rounds[roundId];
-        if (r.state != RoundState.Open) return 0;
-        for (uint256 i; i < r.wishCount; ++i) {
-            amount += creditOf[r.firstToken + i].remaining;
-        }
+    /// not matter.
+    function availableFunding(uint256 roundId) external view returns (uint256) {
+        return _rounds[roundId].state == RoundState.Open ? _roundCredit[roundId] : 0;
     }
 
     function attempt(uint256 attemptId) external view returns (Attempt memory) {
@@ -543,41 +547,65 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
 
     function _dispatch(uint256 cap, bool topUp) private returns (bool) {
         uint256 roundId = nextRound;
-        Round storage r = _rounds[roundId];
-        // Retire one completely cancelled batch per call, even while Intake/head are unavailable.
-        // Never walk a backlog or make a refund depend on advancing this cursor.
-        if (r.wishCount != 0 && r.wishCount == _cancelledWishes[roundId]) {
-            r.state = RoundState.Skipped;
-            _dequeue(roundId);
-            emit RoundSkipped(roundId, 0, msg.sender);
-            return false;
+        {
+            uint256 n = _rounds[roundId].wishCount;
+            // Retire one completely cancelled batch per call, even while Intake/head are unavailable.
+            // Never walk a backlog or make a refund depend on advancing this cursor.
+            if (n != 0 && n == _cancelledWishes[roundId]) {
+                _retire(roundId);
+                return false;
+            }
+            if (activeAttempt != 0 || n == 0) return false;
         }
-        if (activeAttempt != 0) return false;
-        if (r.wishCount == 0 || (topUp && r.wishCount != MAX_ROUND_WISHES)) return false;
+        // funding-r3: only a sealed batch (its credit reached the quote, or it holds 50 wishes) takes a top-up.
+        if (topUp && roundId >= openRound) return false;
         (HeadMode mode, string memory parent) = _head();
         if (mode > HeadMode.Continue) return false;
         bool continuation = mode == HeadMode.Continue;
         (bool ok, uint256 price) = _livePrice(continuation ? IntakeBinding.JOB_CONTINUE : IntakeBinding.JOB_OPEN);
-        uint256 funds = availableFunding(roundId);
-        if (!ok || topUp != (price > funds)) return false;
-
+        if (!ok) return false;
+        uint256 funds = _roundCredit[roundId];
+        uint256 spend = price;
         address sponsor;
-        if (topUp) {
-            uint256 shortfall = price - funds;
-            if (shortfall > cap) revert PriceAboveMax(shortfall, cap);
-            sponsor = msg.sender;
-            _pull(sponsor, shortfall);
-            totalSponsored += shortfall;
-            emit ShortfallFunded(roundId, sponsor, shortfall);
+        if (price > funds) {
+            if (!topUp) {
+                _retireUnderfunded(roundId);
+                return false;
+            }
+            sponsor = _payShortfall(roundId, price - funds, cap);
+            spend = funds;
         } else {
+            if (topUp) return false;
             if (price > cap) revert PriceAboveMax(price, cap);
-            funds = price;
         }
         _dequeue(roundId);
-        _spendCredit(roundId, funds);
-        openPool -= funds;
+        _spendCredit(roundId, spend, funds);
+        openPool -= spend;
         _send(roundId, continuation, parent, true, price, sponsor);
         return true;
+    }
+
+    /// @dev funding-r3: an underfunded sealed batch cannot hold the queue for free. Once its newest
+    /// receipt may be refunded, retire it as Skipped; its credit stays refundable.
+    function _retireUnderfunded(uint256 roundId) private {
+        Round storage r = _rounds[roundId];
+        if (roundId < openRound && block.timestamp >= creditOf[r.firstToken + r.wishCount - 1].refundableAt) {
+            _retire(roundId);
+        }
+    }
+
+    function _payShortfall(uint256 roundId, uint256 shortfall, uint256 cap) private returns (address) {
+        if (shortfall > cap) revert PriceAboveMax(shortfall, cap);
+        _pull(msg.sender, shortfall);
+        totalSponsored += shortfall;
+        emit ShortfallFunded(roundId, msg.sender, shortfall);
+        return msg.sender;
+    }
+
+    function _retire(uint256 roundId) private {
+        _rounds[roundId].state = RoundState.Skipped;
+        _dequeue(roundId);
+        emit RoundSkipped(roundId, 0, msg.sender);
     }
 
     function _dequeue(uint256 roundId) private {
@@ -589,15 +617,24 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         _rounds[++openRound].firstToken = uint64(totalSupply() + 1);
     }
 
-    /// @dev FIFO within one round; refunded receipts hold zero. Surplus never rolls over.
-    function _spendCredit(uint256 roundId, uint256 amount) private {
+    /// @dev In receipt order within one round; refunded receipts hold zero. Surplus never rolls over.
+    /// funding-r3: if the surplus is smaller than the newest receipt's credit, earlier receipts pay in full
+    /// and only the newest keeps change. A larger surplus (the quote fell after sealing) is shared pro
+    /// rata, so no wish of the batch rides on another's payment; the newest nonzero credit takes the dust.
+    function _spendCredit(uint256 roundId, uint256 amount, uint256 funds) private {
         Round storage r = _rounds[roundId];
-        for (uint256 i; amount != 0 && i < r.wishCount; ++i) {
-            Credit storage c = creditOf[r.firstToken + i];
-            uint256 take = c.remaining < amount ? c.remaining : amount;
-            // Both subtractions are bounded by the minimum above.
+        uint256 t = r.firstToken;
+        uint256 end = t + r.wishCount;
+        _roundCredit[roundId] = funds - amount;
+        bool share = funds - amount >= creditOf[end - 1].remaining;
+        for (; amount != 0 && t < end; ++t) {
+            Credit storage c = creditOf[t];
+            uint256 rem = c.remaining;
+            uint256 take = share ? rem * amount / funds : (rem < amount ? rem : amount);
+            // take <= rem and take <= amount <= funds; funds stays the sum of the credits not yet visited.
             unchecked {
-                c.remaining -= take;
+                funds -= rem;
+                c.remaining = rem - take;
                 amount -= take;
             }
         }
